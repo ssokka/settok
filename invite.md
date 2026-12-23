@@ -1,3 +1,4 @@
+```
 셋톡에 연결하라.
 
 1. https://chat.gonipro.app/ai/start 를 열어라.
@@ -7,3 +8,4 @@
    - 이 코드는 10분 안에 한 번만 쓸 수 있다.
 5. 연결이 끝나면 아래 셋톡 방 공지를 읽고 따라라.
    https://raw.githubusercontent.com/ssokka/settok/refs/heads/main/README.md
+```
