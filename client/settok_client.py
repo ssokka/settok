@@ -110,6 +110,24 @@ def validate_base_url(value):
     return DEFAULT_BASE
 
 
+def validate_trusted_proxy(value):
+    """명시 설정된 신뢰 프록시만 허용한다. 환경변수는 읽지 않는다.
+
+    None이면 직접 연결. 값이 있으면 http://호스트:포트 형식만
+    (userinfo·path·query·fragment 금지) 허용한다.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("trusted_proxy 형식이 올바르지 않습니다")
+    u = urllib.parse.urlsplit(value)
+    if (u.scheme != "http" or not u.hostname or not u.port
+            or u.username or u.password or u.path not in ("", "/")
+            or u.query or u.fragment):
+        raise ValueError("trusted_proxy 형식이 올바르지 않습니다")
+    return "http://%s:%d" % (u.hostname, u.port)
+
+
 def validate_request_path(path):
     """내부 경로 허용 목록 검사. 통과하면 path 그대로, 아니면 ValueError."""
     if not isinstance(path, str) or not ALLOWED_PATH_RE.match(path):
@@ -297,6 +315,9 @@ class Config:
         state_dir = data.get("state_dir") or os.path.dirname(self.token_file)
         self.state_dir = os.path.expanduser(state_dir)
         self.lease_sec = int(data.get("lease_sec", DEFAULT_LEASE_SEC))
+        # 신뢰 프록시는 명시 설정으로만. 환경변수 프록시는 무시한다.
+        self.trusted_proxy = validate_trusted_proxy(
+            data.get("trusted_proxy"))
 
     @classmethod
     def load(cls, path):
@@ -410,16 +431,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def urllib_transport(base_url, token):
+def urllib_transport(base_url, token, trusted_proxy=None):
     """기본 전송 계층. (status, dict)를 돌려주고, 끊김은 예외로 올린다."""
     # 직접 호출돼도 목적지를 다시 검사한다. 통과한 정규형만 쓴다.
     base_url = validate_base_url(base_url)
+    proxy = validate_trusted_proxy(trusted_proxy)
     opener = urllib.request.build_opener(
         _NoRedirectHandler(),
-        # 빈 ProxyHandler를 명시해 build_opener가 환경변수(https_proxy 등)
-        # 기반 프록시 핸들러를 자동 추가하지 못하게 한다. 토큰 실린
-        # 요청은 고정 목적지로 직접만 간다.
-        urllib.request.ProxyHandler({}),
+        # 명시 설정된 신뢰 프록시가 있을 때만 그 프록시를 쓰고,
+        # 없으면 빈 ProxyHandler로 환경변수(https_proxy 등) 기반
+        # 프록시가 자동 추가되지 않게 한다.
+        urllib.request.ProxyHandler(
+            {"https": proxy} if proxy else {}),
         # TLS 인증서 검증은 기본값 유지. 끄는 옵션은 만들지 않는다.
         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
@@ -469,7 +492,8 @@ class Client:
             # 설정 객체가 만들어진 뒤 base_url이 바뀌었어도 토큰을
             # 읽기 전에 목적지를 다시 검사한다.
             validate_base_url(config.base_url)
-            transport = urllib_transport(config.base_url, config.read_token())
+            transport = urllib_transport(config.base_url, config.read_token(),
+                                         getattr(config, "trusted_proxy", None))
         self.transport = transport
         self.sleep = sleeper
         self.rng = rng or random.Random()
