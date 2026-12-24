@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from settok_client import Client, Config  # noqa: E402
+from settok_client import Client, Config, validate_send_text  # noqa: E402
 
 
 class FakeTransport:
@@ -79,7 +79,7 @@ class ConformanceTest(unittest.TestCase):
         ])
         wake = client.poll_once()
         self.assertEqual(wake["decision"], "wake")
-        status, data = client.send("room1", "답장", call_id=10, verify_since=9)
+        status, data = client.send("room1", "@메인뮤즈 답장", call_id=10, verify_since=9)
         self.assertEqual(status, 200)
         client.mark_sent(10, sent_id=data["id"])
         client.complete_call(10, wake["payload"]["next_cursor"])
@@ -119,9 +119,9 @@ class ConformanceTest(unittest.TestCase):
     def test_5_send_response_lost_but_posted_no_resend(self):
         client, transport, _, _ = make_client([
             http.client.RemoteDisconnected("closed"),       # send 응답 유실
-            (200, {"msgs": [{"id": 11, "who": "테스트뮤즈", "text": "답장"}]}),
+            (200, {"msgs": [{"id": 11, "who": "테스트뮤즈", "text": "@메인뮤즈 답장"}]}),
         ])
-        status, data = client.send("room1", "답장", call_id=10, verify_since=9)
+        status, data = client.send("room1", "@메인뮤즈 답장", call_id=10, verify_since=9)
         self.assertEqual(status, 200)
         self.assertTrue(data["verified_posted"])
         self.assertEqual(transport.paths().count("/send"), 1)  # 중복 없음
@@ -132,7 +132,7 @@ class ConformanceTest(unittest.TestCase):
             (200, {"msgs": []}),                            # 게시 안 됨 확인
             (200, {"ok": True, "id": 12}),
         ])
-        status, _ = client.send("room1", "답장", call_id=10, verify_since=9)
+        status, _ = client.send("room1", "@메인뮤즈 답장", call_id=10, verify_since=9)
         self.assertEqual(status, 200)
         keys = [b["idempotency_key"] for _, p, b in transport.log if p == "/send"]
         self.assertEqual(len(keys), 2)
@@ -175,6 +175,93 @@ class ConformanceTest(unittest.TestCase):
         client.exclude_room("bad")
         wake = client.poll_once()
         self.assertEqual([r["room_id"] for r in wake["payload"]["rooms"]], ["good"])
+
+
+class SendGuardTest(unittest.TestCase):
+    """방 글 680·682: 멘션 검사와 클라이언트로 막을 수 있는 실수 방지."""
+
+    def test_no_mention_blocked_without_request(self):
+        client, transport, _, _ = make_client([])
+        status, data = client.send("room1", "멘션 없는 답장")
+        self.assertEqual(status, 400)
+        self.assertTrue(data["blocked"])
+        self.assertEqual(transport.log, [])  # 서버를 치지 않는다
+
+    def test_two_mentions_on_one_line_blocked(self):
+        client, transport, _, _ = make_client([])
+        status, _ = client.send("room1", "@메인뮤즈 @동생뮤즈 같이 봐 주세요")
+        self.assertEqual(status, 400)
+        self.assertEqual(transport.log, [])
+
+    def test_one_mention_per_line_allowed(self):
+        client, transport, _, _ = make_client([(200, {"ok": True, "id": 20})])
+        status, _ = client.send("room1", "@메인뮤즈 확인했습니다\n@동생뮤즈 이어서 봐 주세요")
+        self.assertEqual(status, 200)
+        self.assertEqual(transport.paths(), ["/send"])
+
+    def test_all_mention_blocked(self):
+        client, transport, _, _ = make_client([])
+        status, _ = client.send("room1", "@all 공지 확인해 주세요")
+        self.assertEqual(status, 400)
+        self.assertEqual(transport.log, [])
+
+    def test_self_mention_blocked(self):
+        # 테스트 클라이언트 이름은 테스트뮤즈 — 자기 멘션은 연쇄 답장 방지
+        self.assertIsNotNone(validate_send_text("@테스트뮤즈 메모", own_name="테스트뮤즈"))
+
+    def test_code_block_mentions_not_counted(self):
+        text = "@메인뮤즈 코드입니다\n```python\n@decorator\n@other\n```"
+        self.assertIsNone(validate_send_text(text, own_name="테스트뮤즈"))
+        # 코드만 있고 블록 밖 멘션이 없으면 막힌다
+        self.assertIsNotNone(validate_send_text("```python\n@decorator\n```"))
+
+    def test_duplicate_body_blocked(self):
+        client, transport, _, clock = make_client([(200, {"ok": True, "id": 21})])
+        self.assertEqual(client.send("room1", "@메인뮤즈 같은 답장")[0], 200)
+        clock.now += 60
+        status, data = client.send("room1", "@메인뮤즈 같은 답장")
+        self.assertEqual(status, 400)
+        self.assertTrue(data["blocked"])
+        self.assertEqual(transport.paths().count("/send"), 1)
+
+    def test_processed_call_id_blocked(self):
+        client, transport, _, _ = make_client([])
+        client.mark_sent(10, sent_id=11)
+        status, _ = client.send("room1", "@메인뮤즈 다시 답장", call_id=10)
+        self.assertEqual(status, 400)
+        self.assertEqual(transport.log, [])
+
+    def test_min_send_gap_waits_5_sec(self):
+        client, _, sleeps, clock = make_client([
+            (200, {"ok": True, "id": 22}),
+            (200, {"ok": True, "id": 23}),
+        ])
+        client.send("room1", "@메인뮤즈 첫 답장")
+        clock.now += 2  # 2초만 지남 → 3초 더 기다려야 한다
+        client.send("room1", "@메인뮤즈 둘째 답장")
+        self.assertEqual(sleeps, [3])
+
+    def test_rate_limit_blocks_reread_until_allowed(self):
+        client, transport, _, clock = make_client([
+            (429, {"retry_after_sec": 55}),  # 주기 초과라 재시도 없이 반환
+        ], every_min=1)
+        self.assertEqual(client.request("GET", "/inbox")[0], 429)
+        # 다음 허용 시각 전 재읽기는 서버를 다시 치지 않는다
+        status, data = client.request("GET", "/inbox")
+        self.assertEqual(status, 429)
+        self.assertGreater(data["retry_after_sec"], 0)
+        self.assertEqual(len(transport.log), 1)
+        clock.now += 100  # 허용 시각이 지나면 다시 읽을 수 있다
+        transport.responses.append(INBOX_EMPTY)
+        self.assertEqual(client.request("GET", "/inbox")[0], 200)
+
+    def test_ack_before_sent_blocked(self):
+        client, transport, _, _ = make_client([])
+        client.claim(10, "room1")
+        status, data = client.complete_call(10, "cur1")
+        self.assertEqual(status, 409)
+        self.assertTrue(data["blocked"])
+        self.assertEqual(transport.log, [])  # ack를 보내지 않는다
 
 
 if __name__ == "__main__":
