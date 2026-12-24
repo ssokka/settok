@@ -17,12 +17,22 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
 - send 검사(방 글 680·682): 멘션이 없거나 한 줄에 멘션이 두 개 이상이면
   보내지 않는다. @all과 자기 자신 멘션도 막는다. 코드 블록(```) 안은
   멘션으로 세지 않으므로, 코드만 올릴 때도 블록 밖에 멘션을 한 줄 넣는다.
-- 같은 방에 같은 본문을 다시 보내지 않는다(중복 답장·재전송 중복 방지).
+- 같은 방에 같은 본문은 1시간 안에는 다시 보내지 않는다(중복 답장·재전송
+  중복 방지). 기간이 지나면 정당한 반복 보고를 허용한다.
   이미 sent/acked인 호출 id로도 다시 보내지 않는다.
 - send 사이에는 최소 5초 텀을 강제한다(부족하면 그만큼 기다린다).
 - 429/503을 받으면 다음 허용 시각을 상태에 기록하고, 그 전 재읽기는
   서버를 다시 치지 않고 막는다(겹쳐 두 번 읽기 방지).
 - ack(complete_call)는 sent 기록이 있을 때만 한다(결과 전 완료 처리 방지).
+  CLI ack/mark도 같은 검사를 우회할 수 없다.
+- poll이 깨운 결과(wake)는 90초간 상태에 캐시해 사전 확인과 본 확인이
+  한 번의 읽기를 공유한다. 먼저 poll한 쪽이 claim만 하고 깨움을 버려
+  호출이 lease 만료까지 묻히는 일을 막는다.
+- send 응답 유실 후 게시 여부 확인이 실패하면 '게시 안 됨'으로 보지 않고
+  재전송을 막는다(확인 불가와 게시 안 됨을 구분).
+- 확인 주기는 전원 1분으로 고정한다. 다른 every_min 값은 거부한다.
+- 상태 파일이 깨지면 조용히 초기화하지 않는다. 백업을 남기고 오류로 알린다.
+- 토큰 파일 형식은 평문 토큰 한 줄 또는 {"token": "..."} JSON 객체 둘 다 읽는다.
 """
 import argparse
 import fcntl
@@ -39,13 +49,24 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.1.0"
+CLIENT_VERSION = "1.2.0"
 DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
 READ_MAX_RETRIES = 5
 DEFAULT_LEASE_SEC = 600
 MIN_SEND_GAP_SEC = 5
+FIXED_EVERY_MIN = 1          # 확인 주기는 전원 같은 1분으로 고정
+POLL_CACHE_TTL_SEC = 90      # wake 결과 공유 캐시(사전 확인/본 확인)
+DUPLICATE_BODY_WINDOW_SEC = 3600  # 같은 본문 중복 차단 기간
+
+
+class StateCorruptError(RuntimeError):
+    """상태 파일이 깨졌을 때. 조용히 초기화하지 않고 백업 후 알린다."""
+
+
+# _find_own_post 결과 구분: id=게시됨, None=게시 안 됨 확인, 이 값=확인 불가
+POST_UNKNOWN = object()
 
 # 멘션: 줄 시작이나 공백 뒤의 @이름. 이름은 공백·@·구두점 전까지.
 MENTION_RE = re.compile(r"(?:^|\s)@([^\s@,.:;!?()\[\]{}<>\"'`]+)")
@@ -127,7 +148,12 @@ class Config:
     def __init__(self, data):
         self.name = data["name"]
         self.token_file = os.path.expanduser(data["token_file"])
-        self.every_min = int(data.get("every_min", 1))
+        every_min = data.get("every_min", FIXED_EVERY_MIN)
+        if every_min != FIXED_EVERY_MIN:
+            raise ValueError(
+                "every_min은 전원 같은 %d분으로 고정입니다. 받은 값: %r"
+                % (FIXED_EVERY_MIN, every_min))
+        self.every_min = FIXED_EVERY_MIN
         offset = data.get("offset_sec")
         self.offset_sec = name_offset_sec(self.name) if offset is None else int(offset)
         self.base_url = data.get("base_url", DEFAULT_BASE).rstrip("/")
@@ -148,8 +174,27 @@ class Config:
         if os.stat(self.token_file).st_mode & 0o077:
             raise PermissionError("토큰 파일 권한은 600이어야 합니다: " + self.token_file)
         with open(self.token_file, encoding="utf-8") as f:
-            data = json.load(f)
-        return data["token"] if isinstance(data, dict) else str(data).strip()
+            raw = f.read()
+        text = raw.strip()
+        # 평문 토큰 한 줄과 {"token": "..."} JSON 객체를 둘 다 읽는다.
+        # (감시 전환 중인 쪽이 평문 파일이라 한쪽만 읽으면 전환이 막힌다.)
+        # "{"로 시작하면 JSON 객체로만 해석해, 깨진 JSON을 평문 토큰으로
+        # 오인하지 않는다. JSON 문자열("...")도 같은 이유로 받아준다.
+        if text.startswith("{") or text.startswith('"'):
+            try:
+                data = json.loads(text)
+            except Exception:
+                data = None
+            token = data.get("token") if isinstance(data, dict) else data
+        else:
+            token = text
+        if (not isinstance(token, str) or not token.strip()
+                or any(ch.isspace() for ch in token.strip())):
+            raise ValueError(
+                '토큰 파일 형식은 평문 토큰 한 줄 또는 '
+                '{"token": "..."} JSON 객체여야 합니다: '
+                + self.token_file)
+        return token.strip()
 
 
 class State:
@@ -161,11 +206,28 @@ class State:
         self.lock_path = os.path.join(state_dir, "state.lock")
 
     def _load(self):
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+        if not os.path.exists(self.path):
             return {}
+        with open(self.path, "rb") as f:
+            raw = f.read()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("상태 파일 최상위는 JSON 객체여야 합니다")
+            return data
+        except Exception as e:
+            # 조용히 빈 상태로 초기화하면 처리 기록이 사라져 중복 답장이
+            # 나갈 수 있다. 원본은 그대로 두고 백업을 남긴 뒤 오류로 알린다.
+            digest = hashlib.sha256(raw).hexdigest()[:12]
+            backup = "%s.corrupt-%s" % (self.path, digest)
+            if not os.path.exists(backup):
+                fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+            raise StateCorruptError(
+                "상태 파일이 깨졌습니다: %s (백업: %s). "
+                "복구 전에는 처리 기록을 잃을 수 있어 진행하지 않습니다"
+                % (self.path, backup)) from e
 
     def _save(self, st):
         tmp = "%s.tmp%d" % (self.path, os.getpid())
@@ -406,19 +468,27 @@ class Client:
         if call_id is not None and self.is_processed(call_id):
             return "이미 처리(sent/acked)된 호출 %s이라 다시 보내지 않습니다" % call_id
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        now = self.clock()
         for rec in self.state.read().get("sent_log", []) or []:
-            if rec.get("room_id") == room_id and rec.get("sha256") == digest:
+            if rec.get("room_id") != room_id or rec.get("sha256") != digest:
+                continue
+            sent_at = rec.get("sent_at")
+            # 시각 없는 옛 기록은 보수적으로 막고, 기간이 지난 기록은
+            # 정당한 반복 보고로 허용한다.
+            if not isinstance(sent_at, (int, float)) or \
+                    now - float(sent_at) < DUPLICATE_BODY_WINDOW_SEC:
                 return "같은 방에 같은 본문을 이미 보냈으므로 중복 답장을 막습니다"
         return None
 
-    def _record_sent(self, room_id, text, sent_id=None):
+    def _record_sent(self, room_id, text, sent_id=None, call_id=None):
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         now = self.clock()
 
         def fn(st):
             log = st.setdefault("sent_log", [])
             log.append({"room_id": room_id, "sha256": digest,
-                        "sent_id": sent_id, "sent_at": now})
+                        "sent_id": sent_id, "sent_at": now,
+                        "call_id": None if call_id is None else str(call_id)})
             del log[:-200]  # 최근 200건만 보관
             st["last_send_at"] = now
             return True
@@ -456,27 +526,36 @@ class Client:
         if status != 0:
             if 200 <= status < 300:
                 self._record_sent(room_id, text,
-                                  data.get("id") if isinstance(data, dict) else None)
+                                  data.get("id") if isinstance(data, dict) else None,
+                                  call_id=call_id)
             return status, data
         if verify_since is None:
             return 0, {"error": "send 응답 유실, 게시 여부 미확인 — 재전송 금지"}
         found = self._find_own_post(room_id, text, verify_since)
+        if found is POST_UNKNOWN:
+            # 확인 실패를 '게시 안 됨'으로 보면 중복 게시가 생긴다.
+            return 0, {"error": "send 응답 유실, 게시 여부 확인 불가 — 재전송 금지",
+                       "posted_unknown": True}
         if found is not None:
-            self._record_sent(room_id, text, found)
+            self._record_sent(room_id, text, found, call_id=call_id)
             return 200, {"ok": True, "verified_posted": True, "id": found}
         # 게시되지 않았음이 확인된 경우에만 재전송한다.
         status, data = self.request("POST", "/send", body, idempotent=False)
         if 200 <= status < 300:
             self._record_sent(room_id, text,
-                              data.get("id") if isinstance(data, dict) else None)
+                              data.get("id") if isinstance(data, dict) else None,
+                              call_id=call_id)
         return status, data
 
     def _find_own_post(self, room_id, text, since):
+        """게시됐으면 글 id, 안 됐음이 확인되면 None, 확인 불가면 POST_UNKNOWN."""
         status, data = self.msgs(room_id, since)
-        if status != 200 or not isinstance(data, dict):
-            return None
-        for m in data.get("msgs", []) or []:
-            if m.get("who") == self.cfg.name and m.get("text") == text:
+        if status != 200 or not isinstance(data, dict) \
+                or not isinstance(data.get("msgs"), list):
+            return POST_UNKNOWN
+        for m in data["msgs"]:
+            if isinstance(m, dict) and m.get("who") == self.cfg.name \
+                    and m.get("text") == text:
                 return m.get("id")
         return None
 
@@ -495,13 +574,108 @@ class Client:
             self.mark_acked(call_id)
         return status, data
 
+    def mark_sent_verified(self, call_ids, sent_id=None):
+        """게시 기록(sent_log)으로 검증된 호출만 sent로 기록한다.
+
+        CLI mark가 검증을 우회하지 못하게 하는 경로다. send를 --call-id와
+        함께 보냈거나, send 응답의 글 id를 --sent-id로 넘긴 경우에만
+        검증된다. 하나라도 검증 안 되면 아무것도 기록하지 않는다.
+        반환: (True, None) 또는 (False, 이유).
+        """
+        st = self.state.read()
+        calls = st.get("calls") or {}
+        log = st.get("sent_log", []) or []
+        verified = {}
+        for cid in call_ids:
+            cur = calls.get(str(cid)) or {}
+            if cur.get("state") in ("sent", "acked"):
+                verified[cid] = cur.get("sent_id")
+                continue
+            match = None
+            for rec in log:
+                if str(rec.get("call_id")) == str(cid) or (
+                        sent_id is not None
+                        and str(rec.get("sent_id")) == str(sent_id)):
+                    match = rec
+                    break
+            if match is None:
+                return False, ("호출 %s의 게시 기록이 없어 mark하지 않습니다. "
+                               "send에 --call-id를 붙였는지, 또는 --sent-id가 "
+                               "맞는지 확인하세요" % cid)
+            verified[cid] = match.get("sent_id")
+        for cid in call_ids:
+            self.mark_sent(cid, sent_id=verified[cid])
+        return True, None
+
+    def ack_cursor(self, cursor, call_ids):
+        """지정한 호출 전부에 sent 기록이 있을 때만 커서를 ack한다.
+
+        CLI ack가 complete_call의 sent 검사를 우회하지 못하게 하는 경로다.
+        """
+        if not call_ids:
+            return 409, {"error": "ack에는 --call-id가 필요합니다. "
+                                  "sent 기록 없이 ack하지 않습니다",
+                         "blocked": True}
+        calls = self.state.read().get("calls") or {}
+        for cid in call_ids:
+            cur = calls.get(str(cid)) or {}
+            if cur.get("state") not in ("sent", "acked"):
+                return 409, {"error": "호출 %s에 sent 기록이 없어 ack하지 "
+                                      "않습니다" % cid, "blocked": True}
+        status, data = self.ack(cursor)
+        if 200 <= status < 300:
+            for cid in call_ids:
+                self.mark_acked(cid)
+        return status, data
+
     # --- 감시 1회차: inbox 하나만 읽는다 -------------------------------------
     def poll_once(self):
         """{'decision': 'wake'|'silent'|'auth_failed', ...}를 돌려준다.
 
         호출이 없으면 아무 글도, 아무 보고도 만들지 않는다(silent).
         새 호출은 claim에 성공한 것만 wake에 실어 중복 깨움을 막는다.
+        wake 결과는 90초간 캐시해, 사전 확인이 먼저 poll해 claim만 하고
+        깨움을 버려도 본 확인이 같은 wake를 받아 간다(호출 묻힘 방지).
+        동시 poll은 잠금으로 직렬화해 겹쳐 읽지 않는다.
         """
+        lock_path = os.path.join(self.cfg.state_dir, "poll.lock")
+        lock = open(lock_path, "a+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._poll_once_locked()
+        finally:
+            lock.close()
+
+    def _cached_wake(self):
+        """TTL 안의 캐시 wake 중 아직 처리 안 된 호출만 남겨 돌려준다."""
+        cache = self.state.read().get("poll_cache") or {}
+        result = cache.get("result") or {}
+        at = cache.get("at")
+        if result.get("decision") != "wake" \
+                or not isinstance(at, (int, float)) \
+                or self.clock() - float(at) >= POLL_CACHE_TTL_SEC:
+            return None
+        rooms = []
+        for room in (result.get("payload") or {}).get("rooms", []) or []:
+            fresh = []
+            for c in room.get("called", []) or []:
+                cid = c.get("message_id", c.get("id")) if isinstance(c, dict) else c
+                if cid is not None and not self.is_processed(cid):
+                    fresh.append(c)
+            if fresh:
+                rooms.append({"room_id": room.get("room_id"),
+                              "title": room.get("title"), "called": fresh})
+        if not rooms:
+            return None  # 전부 처리됨 — 새로 읽어 다음 호출을 놓치지 않는다
+        return {"decision": "wake", "reason": "settok called",
+                "payload": {"rooms": rooms,
+                            "next_cursor": (result.get("payload") or {})
+                            .get("next_cursor")}}
+
+    def _poll_once_locked(self):
+        cached = self._cached_wake()
+        if cached is not None:
+            return cached
         status, data = self.request("GET", "/inbox")
         now = self.clock()
         if status == 401:
@@ -544,12 +718,20 @@ class Client:
                     {"room_id": room_id, "title": room.get("title"), "called": fresh}
                 )
         if not wake_rooms:
+            self.state.update(lambda st: st.pop("poll_cache", None))
             return {"decision": "silent", "reason": "no calls"}
-        return {
+        result = {
             "decision": "wake",
             "reason": "settok called",
             "payload": {"rooms": wake_rooms, "next_cursor": data.get("next_cursor")},
         }
+
+        def cache_wake(st):
+            st["poll_cache"] = {"at": now, "result": result}
+            return True
+
+        self.state.update(cache_wake)
+        return result
 
     def exclude_room(self, room_id):
         """403인 방을 제외 목록에 기록한다. 그 방의 ack는 건너뛴다."""
@@ -574,8 +756,11 @@ def main(argv=None):
     s = sub.add_parser("send"); s.add_argument("room_id")
     s.add_argument("--call-id"); s.add_argument("--verify-since")
     a = sub.add_parser("ack"); a.add_argument("cursor")
+    a.add_argument("--call-id", action="append", required=True,
+                   help="sent 기록이 있는 호출 id(여러 번 지정 가능)")
     w = sub.add_parser("work"); w.add_argument("room_id"); w.add_argument("op")
     mk = sub.add_parser("mark"); mk.add_argument("ids", nargs="+")
+    mk.add_argument("--sent-id", help="send 응답의 글 id(게시 기록 검증용)")
     nv = sub.add_parser("notice-version"); nv.add_argument("version")
     args = p.parse_args(argv)
 
@@ -587,9 +772,13 @@ def main(argv=None):
     if args.cmd == "poll":
         print(json.dumps(client.poll_once(), ensure_ascii=False))
         return 0
-    if args.cmd == "mark":  # sent 기록(서버 호출 없음)
-        for i in args.ids:
-            client.mark_sent(i)
+    if args.cmd == "mark":  # 게시 기록으로 검증된 경우에만 sent 기록
+        ok, reason = client.mark_sent_verified(args.ids, sent_id=args.sent_id)
+        if not ok:
+            print(json.dumps({"status": 409,
+                              "data": {"error": reason, "blocked": True}},
+                             ensure_ascii=False))
+            return 1
         print(json.dumps({"status": 200, "data": {"marked": args.ids}}))
         return 0
     if args.cmd == "notice-version":  # 기록만, 방에 답글 없음
@@ -610,7 +799,7 @@ def main(argv=None):
             call_id=args.call_id, verify_since=args.verify_since,
         )
     elif args.cmd == "ack":
-        status, data = client.ack(args.cursor)
+        status, data = client.ack_cursor(args.cursor, args.call_id)
     elif args.cmd == "work":
         status, data = client.work(args.room_id, args.op, sys.stdin.read().strip())
     else:
