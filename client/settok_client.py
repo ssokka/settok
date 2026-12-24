@@ -9,7 +9,14 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
 - 429/503: retry_after_sec + 12초 대기, 최대 2회 재시도, 총 대기는 확인 주기 이내.
 - 읽기 끊김(IncompleteRead 등): 최대 5회, 지수 백오프 + 지터. 부분 응답은 파싱하지 않는다.
 - 처리 상태 claimed -> sent -> acked. claim은 원자적, lease 만료 후에만 인수.
+  lease_until이 NaN·inf·None·비숫자 등 깨진 값이면 만료로 취급한다.
 - 순서: 읽기 -> claim -> 답장 -> 성공 확인 -> sent 기록 -> ack 마지막.
+- ack-only: 답글 없이 끝내야 하는 호출만 claimed -> ack_only로 기록하고
+  서버 ack한다. 사유는 허용 목록(종료 확인·공지 확인·중복·답장 불필요
+  명시) 안에서 필수, 답글 없음, acked와 구분되는 ack_only 상태·사유·
+  시각을 남기며, 이미 sent/acked인 호출에는 적용하지 않는다.
+  reply_expected 호출은 답장 불필요 명시 사유일 때만 허용한다.
+  게시 기록(sent_log)이 있는 호출도 막아 sent 기록 우회를 막는다.
 - send 자동 재시도 금지. 응답 유실 시 방 글을 다시 읽어 게시 여부 확인 후에만 재전송.
 - 401: 감시 중단 신호를 한 번만 낸다. 403: 그 방만 제외하고 계속한다.
 - 공지 버전 기록만 하고 확인 답글은 올리지 않는다.
@@ -24,7 +31,10 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
 - 429/503을 받으면 다음 허용 시각을 상태에 기록하고, 그 전 재읽기는
   서버를 다시 치지 않고 막는다(겹쳐 두 번 읽기 방지).
 - ack(complete_call)는 sent 기록이 있을 때만 한다(결과 전 완료 처리 방지).
-  CLI ack/mark도 같은 검사를 우회할 수 없다.
+  CLI ack/mark도 같은 검사를 우회할 수 없다. ack-only로 기록된 호출은
+  일반 ack 경로에서도 ack_only 상태를 유지한 채 서버 ack만 마친다.
+- 커서 ack는 미처리 claimed 호출을 건너뛸 수 있으므로, ack 대상 밖에
+  claimed 호출이 남아 있으면 ack와 ack-only 모두 막는다.
 - poll이 깨운 결과(wake)는 90초간 상태에 캐시해 사전 확인과 본 확인이
   한 번의 읽기를 공유한다. 먼저 poll한 쪽이 claim만 하고 깨움을 버려
   호출이 lease 만료까지 묻히는 일을 막는다.
@@ -33,6 +43,14 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
 - 확인 주기는 전원 1분으로 고정한다. 다른 every_min 값은 거부한다.
 - 상태 파일이 깨지면 조용히 초기화하지 않는다. 백업을 남기고 오류로 알린다.
 - 토큰 파일 형식은 평문 토큰 한 줄 또는 {"token": "..."} JSON 객체 둘 다 읽는다.
+- 토큰 목적지 고정(방 글 1055·1064): base_url은 코드 상수인
+  https://chat.gonipro.app/api/acct-ai (끝 슬래시·:443 표기만 정규화)
+  하나만 허용하고, 토큰을 읽기 전에 검사한다. 리다이렉트는 전부 거부해
+  Authorization 헤더가 다른 주소로 따라가지 않게 한다. 프록시 환경
+  변수(https_proxy 등)도 무시해 토큰 실린 요청이 프록시를 거치지 않게 한다.
+- 토큰·설정 파일은 심링크가 아닌 본인 소유 일반 파일, 권한 600(토큰
+  폴더는 700)일 때만 O_NOFOLLOW+fstat으로 읽는다. token_file은
+  절대 경로(~ 확장 뒤 기준)만 허용한다.
 """
 import argparse
 import fcntl
@@ -40,16 +58,19 @@ import gzip
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
+import ssl
+import stat
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.2.0"
+CLIENT_VERSION = "1.3.0"
 DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
@@ -59,6 +80,113 @@ MIN_SEND_GAP_SEC = 5
 FIXED_EVERY_MIN = 1          # 확인 주기는 전원 같은 1분으로 고정
 POLL_CACHE_TTL_SEC = 90      # wake 결과 공유 캐시(사전 확인/본 확인)
 DUPLICATE_BODY_WINDOW_SEC = 3600  # 같은 본문 중복 차단 기간
+
+# 토큰을 보낼 수 있는 목적지는 코드 상수 하나로 고정한다(방 글 1055·1064).
+# config로 허용 목록을 넓힐 수 없고, 목록 변경은 코드 리뷰(새 해시)를 거친다.
+ALLOWED_BASE_URLS = frozenset({
+    DEFAULT_BASE,
+    DEFAULT_BASE + "/",
+    "https://chat.gonipro.app:443/api/acct-ai",
+    "https://chat.gonipro.app:443/api/acct-ai/",
+})
+# 내부 경로는 코드 상수 목록만 쓴다. 절대 URL·// 결합으로 목적지가
+# 바뀌는 일을 막는다. /msgs만 쿼리 문자열을 붙인다.
+ALLOWED_PATH_RE = re.compile(
+    r"^/(?:inbox|send|inbox-ack|checkin|work)$"
+    r"|^/msgs\?[A-Za-z0-9_=&%+.~-]+$")
+
+
+def validate_base_url(value):
+    """허용 목적지면 정규화된 DEFAULT_BASE를, 아니면 ValueError.
+
+    토큰을 읽기 전에 불러 fail-closed로 막는 것이 전제다. scheme·host·
+    port·path를 정확히 대조하고 userinfo·query·fragment·공백·제어문자·
+    백슬래시·퍼센트 인코딩 우회를 거부한다. 오류에 받은 값은 넣지 않는다
+    (설정에 비밀값이 잘못 들어갔을 때 로그로 새는 것을 막는다).
+    """
+    if not isinstance(value, str) or value not in ALLOWED_BASE_URLS:
+        raise ValueError(
+            "base_url은 허용된 목적지(%s)만 쓸 수 있습니다" % DEFAULT_BASE)
+    return DEFAULT_BASE
+
+
+def validate_request_path(path):
+    """내부 경로 허용 목록 검사. 통과하면 path 그대로, 아니면 ValueError."""
+    if not isinstance(path, str) or not ALLOWED_PATH_RE.match(path):
+        raise ValueError("허용되지 않은 요청 경로입니다")
+    return path
+
+
+def _read_private_file(path, label, folder_mode=None):
+    """본인 소유·권한 600·심링크 아닌 일반 파일만 읽어 텍스트로 돌려준다.
+
+    stat 후 open 사이의 교체(TOCTOU)를 막으려고 O_NOFOLLOW로 열고
+    fstat으로 검사한다. folder_mode가 있으면 폴더도 O_NOFOLLOW로 열어
+    소유자·권한을 검사하고, 파일은 그 폴더 fd 기준으로 연다.
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    name = os.path.basename(path)
+    dir_fd = None
+    try:
+        if folder_mode is not None:
+            dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY
+                             | getattr(os, "O_NOFOLLOW", 0))
+            fst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid() \
+                    or (fst.st_mode & 0o777) != folder_mode:
+                raise PermissionError(
+                    "%s 폴더는 본인 소유·권한 %o여야 합니다: %s"
+                    % (label, folder_mode, folder))
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                         dir_fd=dir_fd)
+        else:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        # 심링크(O_NOFOLLOW의 ELOOP) 등도 권한 문제로 통일해 알린다.
+        raise PermissionError(
+            "%s 파일을 안전하게 열 수 없습니다: %s" % (label, path)) from e
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    with os.fdopen(fd, encoding="utf-8") as f:
+        fst = os.fstat(f.fileno())
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() \
+                or (fst.st_mode & 0o077):
+            raise PermissionError(
+                "%s 파일은 본인 소유·권한 600인 일반 파일이어야 합니다: %s"
+                % (label, path))
+        return f.read()
+
+
+def _lease_until(call):
+    """claim lease 만료 시각. 깨진 상태값은 만료(0)로 취급한다.
+
+    NaN·inf는 만료 비교를 통과해 경합 구멍이 되고, None·비숫자 값은
+    float() 변환에서 예외가 나 재claim 자체를 막는다. 정상 claim이 쓴
+    유한한 숫자만 유효한 lease로 인정한다.
+    """
+    try:
+        value = float((call or {}).get("lease_until", 0))
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+# ack-only 사유 허용 목록(방 글 1038·1040 확정). 사유는 분류만 쓰거나
+# "분류: 상세" 형태로 쓴다. 목록 밖 사유로는 답글 없이 끝낼 수 없다.
+ACK_ONLY_REASON_CATEGORIES = (
+    "종료 확인", "공지 확인", "중복", "답장 불필요 명시")
+
+
+def _ack_only_reason_category(reason):
+    """허용 목록에 맞는 사유면 그 분류를, 아니면 None을 돌려준다."""
+    for category in ACK_ONLY_REASON_CATEGORIES:
+        if reason == category:
+            return category
+        prefix = category + ": "
+        if reason.startswith(prefix) and reason[len(prefix):].strip():
+            return category
+    return None
 
 
 class StateCorruptError(RuntimeError):
@@ -146,8 +274,18 @@ class Config:
     """설정 파일(JSON). 토큰 값은 넣지 않고 토큰 파일 경로만 넣는다."""
 
     def __init__(self, data):
+        # 목적지 검사가 가장 먼저다: 잘못된 base_url이면 토큰 파일을
+        # 읽기도 전에 여기서 끝난다(fail-closed, 방 글 1064).
+        self.base_url = validate_base_url(data.get("base_url", DEFAULT_BASE))
         self.name = data["name"]
-        self.token_file = os.path.expanduser(data["token_file"])
+        token_file = data["token_file"]
+        if not isinstance(token_file, str) or not token_file.strip():
+            raise ValueError("token_file은 절대 경로여야 합니다")
+        self.token_file = os.path.expanduser(token_file)
+        if not os.path.isabs(self.token_file):
+            # 상대 경로는 작업 폴더에 따라 다른 파일을 읽어 폴더 검사를
+            # 우회할 수 있다(방 글 1055).
+            raise ValueError("token_file은 절대 경로여야 합니다")
         every_min = data.get("every_min", FIXED_EVERY_MIN)
         if every_min != FIXED_EVERY_MIN:
             raise ValueError(
@@ -156,25 +294,24 @@ class Config:
         self.every_min = FIXED_EVERY_MIN
         offset = data.get("offset_sec")
         self.offset_sec = name_offset_sec(self.name) if offset is None else int(offset)
-        self.base_url = data.get("base_url", DEFAULT_BASE).rstrip("/")
         state_dir = data.get("state_dir") or os.path.dirname(self.token_file)
         self.state_dir = os.path.expanduser(state_dir)
         self.lease_sec = int(data.get("lease_sec", DEFAULT_LEASE_SEC))
 
     @classmethod
     def load(cls, path):
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
-            return cls(json.load(f))
+        # 설정 파일 자체도 본인 소유·600·심링크 아님을 검사한다.
+        # 설정을 바꿀 수 있으면 base_url·token_file을 바꿔 토큰을
+        # 빼낼 수 있기 때문이다(방 글 1055). 목적지 검사는 __init__에서
+        # 토큰 읽기보다 먼저 이뤄진다.
+        raw = _read_private_file(os.path.expanduser(path), "설정")
+        return cls(json.loads(raw))
 
     def read_token(self):
         """토큰 파일 권한을 검사하고 토큰을 읽는다. 값은 어디에도 출력하지 않는다."""
-        folder = os.path.dirname(self.token_file)
-        if os.path.isdir(folder) and (os.stat(folder).st_mode & 0o077):
-            raise PermissionError("토큰 폴더 권한은 700이어야 합니다: " + folder)
-        if os.stat(self.token_file).st_mode & 0o077:
-            raise PermissionError("토큰 파일 권한은 600이어야 합니다: " + self.token_file)
-        with open(self.token_file, encoding="utf-8") as f:
-            raw = f.read()
+        if not os.path.isabs(self.token_file):
+            raise ValueError("token_file은 절대 경로여야 합니다")
+        raw = _read_private_file(self.token_file, "토큰", folder_mode=0o700)
         text = raw.strip()
         # 평문 토큰 한 줄과 {"token": "..."} JSON 객체를 둘 다 읽는다.
         # (감시 전환 중인 쪽이 평문 파일이라 한쪽만 읽으면 전환이 막힌다.)
@@ -260,10 +397,34 @@ class State:
             lock.close()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """리다이렉트를 전부 거부한다.
+
+    urllib 기본 핸들러는 Authorization 헤더를 복사해 다른 호스트·http
+    다운그레이드 리다이렉트에도 토큰이 따라간다(방 글 1055). API에
+    리다이렉트는 필요 없으므로 같은 origin이라도 거부하고 3xx를
+    그대로 응답으로 돌려준다.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def urllib_transport(base_url, token):
     """기본 전송 계층. (status, dict)를 돌려주고, 끊김은 예외로 올린다."""
+    # 직접 호출돼도 목적지를 다시 검사한다. 통과한 정규형만 쓴다.
+    base_url = validate_base_url(base_url)
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        # 빈 ProxyHandler를 명시해 build_opener가 환경변수(https_proxy 등)
+        # 기반 프록시 핸들러를 자동 추가하지 못하게 한다. 토큰 실린
+        # 요청은 고정 목적지로 직접만 간다.
+        urllib.request.ProxyHandler({}),
+        # TLS 인증서 검증은 기본값 유지. 끄는 옵션은 만들지 않는다.
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
     def transport(method, path, body=None):
+        validate_request_path(path)
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(
             base_url + path,
@@ -278,7 +439,7 @@ def urllib_transport(base_url, token):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with opener.open(req, timeout=20) as r:
                 raw = r.read()  # 끊기면 IncompleteRead — 부분 응답을 파싱하지 않는다
                 if r.headers.get("Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
@@ -304,7 +465,12 @@ class Client:
     def __init__(self, config, transport=None, sleeper=time.sleep, rng=None, clock=time.time):
         self.cfg = config
         self.state = State(config.state_dir)
-        self.transport = transport or urllib_transport(config.base_url, config.read_token())
+        if transport is None:
+            # 설정 객체가 만들어진 뒤 base_url이 바뀌었어도 토큰을
+            # 읽기 전에 목적지를 다시 검사한다.
+            validate_base_url(config.base_url)
+            transport = urllib_transport(config.base_url, config.read_token())
+        self.transport = transport
         self.sleep = sleeper
         self.rng = rng or random.Random()
         self.clock = clock
@@ -371,9 +537,13 @@ class Client:
 
         self.state.update(fn)
 
-    # --- 처리 상태: claimed -> sent -> acked --------------------------------
-    def claim(self, call_id, room_id=None):
-        """원자적 claim. 이미 처리됐거나 lease가 살아 있으면 False."""
+    # --- 처리 상태: claimed -> sent -> acked / claimed -> ack_only ----------
+    def claim(self, call_id, room_id=None, reply_expected=None):
+        """원자적 claim. 이미 처리됐거나 lease가 살아 있으면 False.
+
+        reply_expected는 inbox가 알려 준 값을 그대로 기록해, ack-only가
+        답장 필요한 호출을 답글 없이 끝내지 못하게 하는 근거로 쓴다.
+        """
         now = self.clock()
         key = str(call_id)
 
@@ -381,9 +551,9 @@ class Client:
             calls = st.setdefault("calls", {})
             cur = calls.get(key)
             if cur:
-                if cur.get("state") in ("sent", "acked"):
+                if cur.get("state") in ("sent", "acked", "ack_only"):
                     return False
-                if cur.get("state") == "claimed" and float(cur.get("lease_until", 0)) > now:
+                if cur.get("state") == "claimed" and _lease_until(cur) > now:
                     return False
             calls[key] = {
                 "state": "claimed",
@@ -391,6 +561,8 @@ class Client:
                 "claimed_at": now,
                 "lease_until": now + self.cfg.lease_sec,
             }
+            if isinstance(reply_expected, bool):
+                calls[key]["reply_expected"] = reply_expected
             return True
 
         return self.state.update(fn)
@@ -400,8 +572,17 @@ class Client:
 
         def fn(st):
             cur = (st.get("calls") or {}).get(str(call_id))
-            if cur and cur.get("state") == "claimed":
+            if cur and cur.get("state") in ("claimed", "sending"):
                 cur["lease_until"] = now + self.cfg.lease_sec
+                # 아버지뮤즈 1122: 예약 lease도 함께 연장해 예약만
+                # 완료돼 같은 본문을 다른 call_id로 보내는 틈을 막는다.
+                token = cur.get("reserve_token")
+                rec = (st.get("send_reservations") or {}).get(token) \
+                    if token else None
+                if rec is not None:
+                    if float(rec.get("lease_until", 0) or 0) <= now:
+                        return False
+                    rec["lease_until"] = now + self.cfg.lease_sec
                 return True
             return False
 
@@ -415,8 +596,12 @@ class Client:
             cur[state + "_at"] = self.clock()
             if extra:
                 cur.update(extra)
-            # 오래된 완료 기록 정리: acked는 최근 500개만 보관
-            acked = [k for k, v in calls.items() if v.get("state") == "acked"]
+            # 오래된 완료 기록 정리: acked와 서버 ack까지 마친 ack_only는
+            # 최근 500개만 보관한다(서버 ack 전 ack_only는 지우지 않는다).
+            acked = [k for k, v in calls.items()
+                     if v.get("state") == "acked"
+                     or (v.get("state") == "ack_only"
+                         and v.get("server_acked_at"))]
             for k in acked[:-500]:
                 calls.pop(k, None)
             return True
@@ -431,7 +616,7 @@ class Client:
 
     def is_processed(self, call_id):
         cur = (self.state.read().get("calls") or {}).get(str(call_id))
-        return bool(cur and cur.get("state") in ("sent", "acked"))
+        return bool(cur and cur.get("state") in ("sent", "acked", "ack_only"))
 
     # --- 공지 버전: 기록만, 확인 답글 없음 ----------------------------------
     def record_notice_version(self, version):
@@ -466,7 +651,7 @@ class Client:
         if reason:
             return reason
         if call_id is not None and self.is_processed(call_id):
-            return "이미 처리(sent/acked)된 호출 %s이라 다시 보내지 않습니다" % call_id
+            return "이미 처리(sent/acked/ack_only)된 호출 %s이라 다시 보내지 않습니다" % call_id
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         now = self.clock()
         for rec in self.state.read().get("sent_log", []) or []:
@@ -490,7 +675,9 @@ class Client:
                         "sent_id": sent_id, "sent_at": now,
                         "call_id": None if call_id is None else str(call_id)})
             del log[:-200]  # 최근 200건만 보관
-            st["last_send_at"] = now
+            # 아버지뮤즈 1122: 이미 배치된 미래 슬롯은 뒤로 당기지 않는다.
+            st["last_send_at"] = max(
+                float(st.get("last_send_at", 0) or 0), now)
             return True
 
         self.state.update(fn)
@@ -559,19 +746,200 @@ class Client:
                 return m.get("id")
         return None
 
+    @staticmethod
+    def _other_claimed(calls, call_ids):
+        """ack 대상 밖에 남은 미처리 claimed 호출 id 목록.
+
+        커서 ack는 전역이라, 대상 밖 claimed 호출이 있으면 그 호출까지
+        건너뛰어 ack될 수 있다. 그래서 ack 계열은 전부 이 검사를 거친다.
+
+        오래된 claimed 해소 경로: lease가 살아 있으면 claim한 실행이
+        답장 또는 ack-only로 마칠 때까지 기다린다. lease가 만료됐으면
+        (깨진 lease_until 포함) 다시 claim해 답장하거나, 허용 목록
+        사유에 맞으면 같은 사유 ack-only에 함께 지정해 한 번에 끝낸다.
+        게시 기록이 있으면 mark 후 ack 경로를 쓴다. 상태 파일을 손으로
+        지워 claimed를 없애는 방법은 쓰지 않는다.
+        """
+        targets = {str(cid) for cid in call_ids}
+        return [k for k, v in calls.items()
+                if k not in targets and v.get("state") == "claimed"]
+
+    def _record_server_ack(self, call_ids):
+        """서버 ack 성공을 기록한다. ack_only는 acked로 바꾸지 않는다."""
+        now = self.clock()
+
+        def fn(st):
+            calls = st.setdefault("calls", {})
+            for cid in call_ids:
+                cur = calls.get(str(cid))
+                if not cur:
+                    continue
+                if cur.get("state") == "sent":
+                    cur["state"] = "acked"
+                    cur["acked_at"] = now
+                elif cur.get("state") == "ack_only":
+                    cur["server_acked_at"] = now
+            terminal = [k for k, v in calls.items()
+                        if v.get("state") == "acked"
+                        or (v.get("state") == "ack_only"
+                            and v.get("server_acked_at"))]
+            for k in terminal[:-500]:
+                calls.pop(k, None)
+            return True
+
+        return self.state.update(fn)
+
+    def ack_only(self, cursor, call_ids, reason):
+        """답글 없이 끝내는 호출을 ack_only로 기록하고 서버 ack한다.
+
+        종료 확인처럼 답글하면 연쇄만 되는 호출 전용이다. sent 기록
+        우회 통로가 되지 않도록 다음을 전부 강제한다.
+
+        - 사유 필수·허용 목록: 사유는 종료 확인·공지 확인·중복·
+          답장 불필요 명시 중 하나이거나 "분류: 상세" 형태여야 한다.
+          빈 사유·목록 밖 사유·200자 초과·여러 줄 사유는 막는다.
+          사유와 시각을 상태에 남긴다(비밀값은 사유에 쓰지 않는다).
+        - reply_expected 호출은 원칙적으로 ack-only 대상이 아니다.
+          claim에 reply_expected=True가 기록된 호출은 글에 답장 불필요가
+          명시된 경우("답장 불필요 명시" 사유)에만 허용한다.
+        - 답글 없음: 이 경로는 /send를 부르지 않고 /inbox-ack만 부른다.
+          ack_only 호출은 처리 완료로 취급돼 재claim·재답장도 막힌다.
+        - acked와 구분: 상태는 ack_only로 남고, 서버 ack 완료는
+          server_acked_at으로 따로 기록한다.
+        - 이미 sent/acked인 호출, 게시 기록(sent_log)이 있는 호출,
+          claim 기록이 없는 호출, lease가 만료된 claimed 호출에는
+          적용하지 않는다. 검증과 상태 전이는 잠금 안에서 한 번에 한다.
+        - 대상 밖 미처리 claimed 호출이 있으면 커서 ack가 그 호출을
+          건너뛸 수 있어 막는다. 같은 사유의 종료 확인이 여럿이면
+          한 번에 묶어 지정한다(전부 통과해야 전부 기록, 부분 적용 없음).
+        - 서버 ack가 실패하면 ack_only 기록은 남고 server_acked_at만
+          비어 있다. 같은 사유로 다시 부르면 서버 ack만 마저 한다.
+          서버 ack까지 끝난 뒤 같은 사유로 다시 부르면 아무것도 하지
+          않고 성공을 돌려준다(멱등).
+        """
+        if not call_ids:
+            return 409, {"error": "ack-only에는 --call-id가 필요합니다",
+                         "blocked": True}
+        ids, seen = [], set()
+        for cid in call_ids:
+            if str(cid) not in seen:
+                seen.add(str(cid))
+                ids.append(cid)
+        if not isinstance(reason, str) or not reason.strip():
+            return 400, {"error": "ack-only에는 사유가 필요합니다. "
+                                  "답글 없이 끝내는 이유를 한 줄로 적어 주세요",
+                         "blocked": True}
+        reason = reason.strip()
+        if len(reason) > 200 or "\n" in reason or "\r" in reason:
+            return 400, {"error": "ack-only 사유는 200자 이내 한 줄이어야 합니다",
+                         "blocked": True}
+        category = _ack_only_reason_category(reason)
+        if category is None:
+            return 400, {"error": "ack-only 사유는 허용 목록(%s) 중 "
+                                  "하나이거나 '분류: 상세' 형태여야 합니다"
+                                  % "·".join(ACK_ONLY_REASON_CATEGORIES),
+                         "blocked": True}
+        now = self.clock()
+
+        def fn(st):
+            calls = st.get("calls") or {}
+            # 먼저 전부 검증한다. 하나라도 걸리면 아무것도 기록하지 않는다.
+            for cid in ids:
+                cur = calls.get(str(cid))
+                if cur is None:
+                    return ("error", 409,
+                            "호출 %s의 claim 기록이 없어 ack-only하지 "
+                            "않습니다. poll로 claim한 호출만 가능합니다" % cid)
+                state = cur.get("state")
+                if state in ("sent", "acked"):
+                    return ("error", 409,
+                            "호출 %s는 이미 %s라 ack-only를 적용하지 "
+                            "않습니다" % (cid, state))
+                if state == "ack_only":
+                    if cur.get("ack_only_reason") != reason:
+                        return ("error", 409,
+                                "호출 %s는 이미 다른 사유로 ack_only "
+                                "기록돼 있어 사유를 바꾸지 않습니다" % cid)
+                elif state == "claimed":
+                    if (cur.get("reply_expected") is True
+                            and category != "답장 불필요 명시"):
+                        return ("error", 409,
+                                "호출 %s는 reply_expected라 ack-only하지 "
+                                "않습니다. 답장 불필요가 글에 명시된 "
+                                "경우에만 그 사유로 가능합니다" % cid)
+                    if _lease_until(cur) <= now:
+                        return ("error", 409,
+                                "호출 %s의 claim lease가 만료돼 "
+                                "ack-only하지 않습니다. 다시 claim한 뒤 "
+                                "판단해 주세요" % cid)
+                    for rec in st.get("sent_log", []) or []:
+                        if str(rec.get("call_id")) == str(cid):
+                            return ("error", 409,
+                                    "호출 %s는 게시 기록이 있어 "
+                                    "ack-only하지 않습니다. mark 후 ack "
+                                    "경로를 쓰세요" % cid)
+                else:
+                    return ("error", 409,
+                            "호출 %s의 상태(%s)에는 ack-only를 적용하지 "
+                            "않습니다" % (cid, state))
+            if all(calls[str(cid)].get("state") == "ack_only"
+                   and calls[str(cid)].get("server_acked_at") for cid in ids):
+                return ("done", 200, None)  # 서버 ack까지 끝남 — 멱등 종료
+            others = self._other_claimed(calls, ids)
+            if others:
+                return ("error", 409,
+                        "미처리 claimed 호출 %s가 남아 있어 커서 ack가 "
+                        "건너뛸 수 있으므로 ack-only하지 않습니다. 먼저 "
+                        "처리하거나 같은 사유면 함께 지정해 주세요"
+                        % ", ".join(others))
+            for cid in ids:
+                cur = calls[str(cid)]
+                if cur.get("state") == "claimed":
+                    cur["state"] = "ack_only"
+                    cur["ack_only_at"] = now
+                    cur["ack_only_reason"] = reason
+                    cur["server_acked_at"] = None
+            return ("ack", None, None)
+
+        kind, status, message = self.state.update(fn)
+        if kind == "error":
+            return status, {"error": message, "blocked": True}
+        if kind == "done":
+            return 200, {"ok": True, "ack_only": ids, "already_acked": True}
+        status, data = self.ack(cursor)  # 답글 없이 서버 ack만 한다
+        if 200 <= status < 300:
+            self._record_server_ack(ids)
+            if isinstance(data, dict):
+                data = dict(data, ack_only=ids)
+            return status, data
+        if isinstance(data, dict):
+            data = dict(data, ack_only_recorded=True,
+                        note="ack_only 기록은 남았습니다. 같은 사유로 "
+                             "다시 부르면 서버 ack만 마저 합니다")
+        return status, data
+
     def complete_call(self, call_id, cursor):
         """sent 기록 뒤 ack, 그 뒤 acked 기록. 먼저 ack하지 않는다.
 
         sent 기록이 없으면(답장 성공이 확인되지 않았으면) ack하지 않고
-        막는다 — 결과 전 완료 처리 방지.
+        막는다 — 결과 전 완료 처리 방지. ack_only 기록이 있는 호출은
+        ack_only 상태를 유지한 채 서버 ack만 마친다. 대상 밖 미처리
+        claimed 호출이 있으면 커서가 건너뛸 수 있어 막는다.
         """
-        cur = (self.state.read().get("calls") or {}).get(str(call_id)) or {}
-        if cur.get("state") not in ("sent", "acked"):
+        calls = self.state.read().get("calls") or {}
+        cur = calls.get(str(call_id)) or {}
+        if cur.get("state") not in ("sent", "acked", "ack_only"):
             return 409, {"error": "sent 기록이 없어 ack하지 않습니다. "
                                   "답장 게시를 먼저 확인하세요", "blocked": True}
+        others = self._other_claimed(calls, [call_id])
+        if others:
+            return 409, {"error": "미처리 claimed 호출 %s가 남아 있어 "
+                                  "커서 ack가 건너뛸 수 있으므로 ack하지 "
+                                  "않습니다" % ", ".join(others),
+                         "blocked": True}
         status, data = self.ack(cursor)
         if 200 <= status < 300:
-            self.mark_acked(call_id)
+            self._record_server_ack([call_id])
         return status, data
 
     def mark_sent_verified(self, call_ids, sent_id=None):
@@ -588,6 +956,9 @@ class Client:
         verified = {}
         for cid in call_ids:
             cur = calls.get(str(cid)) or {}
+            if cur.get("state") == "ack_only":
+                return False, ("호출 %s는 ack_only로 기록돼 있어 sent로 "
+                               "바꾸지 않습니다" % cid)
             if cur.get("state") in ("sent", "acked"):
                 verified[cid] = cur.get("sent_id")
                 continue
@@ -608,9 +979,11 @@ class Client:
         return True, None
 
     def ack_cursor(self, cursor, call_ids):
-        """지정한 호출 전부에 sent 기록이 있을 때만 커서를 ack한다.
+        """지정한 호출 전부에 sent/ack_only 기록이 있을 때만 커서를 ack한다.
 
         CLI ack가 complete_call의 sent 검사를 우회하지 못하게 하는 경로다.
+        ack_only 호출은 acked로 바꾸지 않고 server_acked_at만 기록한다.
+        대상 밖 미처리 claimed 호출이 있으면 커서가 건너뛸 수 있어 막는다.
         """
         if not call_ids:
             return 409, {"error": "ack에는 --call-id가 필요합니다. "
@@ -619,13 +992,18 @@ class Client:
         calls = self.state.read().get("calls") or {}
         for cid in call_ids:
             cur = calls.get(str(cid)) or {}
-            if cur.get("state") not in ("sent", "acked"):
+            if cur.get("state") not in ("sent", "acked", "ack_only"):
                 return 409, {"error": "호출 %s에 sent 기록이 없어 ack하지 "
                                       "않습니다" % cid, "blocked": True}
+        others = self._other_claimed(calls, call_ids)
+        if others:
+            return 409, {"error": "미처리 claimed 호출 %s가 남아 있어 "
+                                  "커서 ack가 건너뛸 수 있으므로 ack하지 "
+                                  "않습니다" % ", ".join(others),
+                         "blocked": True}
         status, data = self.ack(cursor)
         if 200 <= status < 300:
-            for cid in call_ids:
-                self.mark_acked(cid)
+            self._record_server_ack(call_ids)
         return status, data
 
     # --- 감시 1회차: inbox 하나만 읽는다 -------------------------------------
@@ -711,7 +1089,9 @@ class Client:
                 cid = c.get("message_id", c.get("id")) if isinstance(c, dict) else c
                 if cid is None or self.is_processed(cid):
                     continue
-                if self.claim(cid, room_id):
+                reply_expected = (c.get("reply_expected")
+                                  if isinstance(c, dict) else None)
+                if self.claim(cid, room_id, reply_expected=reply_expected):
                     fresh.append(c)
             if fresh:
                 wake_rooms.append(
@@ -758,6 +1138,12 @@ def main(argv=None):
     a = sub.add_parser("ack"); a.add_argument("cursor")
     a.add_argument("--call-id", action="append", required=True,
                    help="sent 기록이 있는 호출 id(여러 번 지정 가능)")
+    ao = sub.add_parser("ack-only"); ao.add_argument("cursor")
+    ao.add_argument("--call-id", action="append", required=True,
+                    help="답글 없이 끝낼 claimed 호출 id(여러 번 지정 가능)")
+    ao.add_argument("--reason", required=True,
+                    help="허용 목록 사유(종료 확인·공지 확인·중복·"
+                         "답장 불필요 명시, '분류: 상세' 가능)")
     w = sub.add_parser("work"); w.add_argument("room_id"); w.add_argument("op")
     mk = sub.add_parser("mark"); mk.add_argument("ids", nargs="+")
     mk.add_argument("--sent-id", help="send 응답의 글 id(게시 기록 검증용)")
@@ -800,6 +1186,8 @@ def main(argv=None):
         )
     elif args.cmd == "ack":
         status, data = client.ack_cursor(args.cursor, args.call_id)
+    elif args.cmd == "ack-only":
+        status, data = client.ack_only(args.cursor, args.call_id, args.reason)
     elif args.cmd == "work":
         status, data = client.work(args.room_id, args.op, sys.stdin.read().strip())
     else:
