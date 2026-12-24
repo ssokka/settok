@@ -3,14 +3,18 @@
 
 실행: python3 -m unittest discover -s client/tests -v   (저장소 루트에서)
 """
+import glob
 import http.client
+import json
 import os
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from settok_client import Client, Config, validate_send_text  # noqa: E402
+from settok_client import (  # noqa: E402
+    DUPLICATE_BODY_WINDOW_SEC, POLL_CACHE_TTL_SEC, Client, Config,
+    StateCorruptError, validate_send_text)
 
 
 class FakeTransport:
@@ -90,9 +94,16 @@ class ConformanceTest(unittest.TestCase):
         self.assertIn("idempotency_key", transport.log[1][2])
 
     def test_3_redelivery_no_second_reply(self):
-        client, transport, _, _ = make_client([INBOX_ONE_CALL, INBOX_ONE_CALL])
+        client, transport, _, clock = make_client(
+            [INBOX_ONE_CALL, INBOX_ONE_CALL])
         self.assertEqual(client.poll_once()["decision"], "wake")
-        # 같은 호출 재전달: claim이 살아 있어 두 번째 깨움 없음
+        # 90초 안의 재확인(사전 확인/본 확인)은 같은 wake를 공유한다.
+        # 먼저 poll한 쪽이 깨움을 버려도 호출이 묻히지 않는다.
+        again = client.poll_once()
+        self.assertEqual(again["decision"], "wake")
+        self.assertEqual(transport.paths(), ["/inbox"])  # 다시 읽지 않음
+        # 캐시가 지나고 lease가 살아 있으면 재전달로 다시 깨우지 않는다.
+        clock.now += POLL_CACHE_TTL_SEC + 1
         self.assertEqual(client.poll_once()["decision"], "silent")
         self.assertNotIn("/send", transport.paths())
 
@@ -101,7 +112,7 @@ class ConformanceTest(unittest.TestCase):
             (429, {"retry_after_sec": 5}),
             (429, {"retry_after_sec": 5}),
             (429, {"retry_after_sec": 5}),
-        ], every_min=5)
+        ])
         status, _ = client.request("GET", "/inbox")
         self.assertEqual(status, 429)
         self.assertEqual(sleeps, [17, 17])          # 안내 시간 + 12초
@@ -161,7 +172,7 @@ class ConformanceTest(unittest.TestCase):
         client, transport, sleeps, _ = make_client([
             http.client.IncompleteRead(b"partial"),
             INBOX_EMPTY,
-        ], every_min=5)
+        ])
         status, _ = client.request("GET", "/inbox")
         self.assertEqual(status, 200)
         self.assertEqual(len(sleeps), 1)
@@ -262,6 +273,117 @@ class SendGuardTest(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertTrue(data["blocked"])
         self.assertEqual(transport.log, [])  # ack를 보내지 않는다
+
+
+class ReviewFixTest(unittest.TestCase):
+    """동생뮤즈 검토(방 글 726) 1~5와 사소한 지적의 회귀 테스트."""
+
+    def test_poll_cache_not_redelivered_after_processed(self):
+        client, transport, _, _ = make_client([INBOX_ONE_CALL, INBOX_EMPTY])
+        self.assertEqual(client.poll_once()["decision"], "wake")
+        client.mark_sent(10, sent_id=11)
+        # 처리된 호출은 캐시로 다시 깨우지 않고 새로 읽는다.
+        self.assertEqual(client.poll_once()["decision"], "silent")
+        self.assertEqual(transport.paths(), ["/inbox", "/inbox"])
+
+    def test_send_lost_and_verify_fails_no_resend(self):
+        client, transport, _, _ = make_client([
+            http.client.RemoteDisconnected("closed"),   # send 응답 유실
+            (500, {"error": "boom"}),                    # 게시 여부 확인 불가
+        ])
+        status, data = client.send("room1", "@메인뮤즈 답장",
+                                   call_id=10, verify_since=9)
+        self.assertEqual(status, 0)
+        self.assertTrue(data["posted_unknown"])
+        self.assertEqual(transport.paths().count("/send"), 1)  # 재전송 없음
+
+    def test_ack_cursor_requires_sent_record(self):
+        client, transport, _, _ = make_client([(200, {"ok": True})])
+        client.claim(10, "room1")
+        status, data = client.ack_cursor("cur1", [10])
+        self.assertEqual(status, 409)
+        self.assertTrue(data["blocked"])
+        self.assertEqual(client.ack_cursor("cur1", [])[0], 409)
+        self.assertEqual(transport.log, [])  # ack를 보내지 않는다
+        client.mark_sent(10, sent_id=11)
+        self.assertEqual(client.ack_cursor("cur1", [10])[0], 200)
+        self.assertEqual(transport.paths(), ["/inbox-ack"])
+
+    def test_mark_requires_posted_record(self):
+        client, transport, _, _ = make_client([(200, {"ok": True, "id": 11})])
+        ok, _ = client.mark_sent_verified([10])
+        self.assertFalse(ok)                      # 게시 기록 없으면 차단
+        self.assertFalse(client.is_processed(10))
+        client.send("room1", "@메인뮤즈 답장", call_id=10, verify_since=9)
+        ok, _ = client.mark_sent_verified([10])   # --call-id 기록으로 검증
+        self.assertTrue(ok)
+        self.assertTrue(client.is_processed(10))
+
+    def test_mark_with_sent_id(self):
+        client, _, _, _ = make_client([(200, {"ok": True, "id": 11})])
+        client.send("room1", "@메인뮤즈 답장")     # call_id 없이 보낸 경우
+        self.assertFalse(client.mark_sent_verified([10])[0])
+        self.assertTrue(client.mark_sent_verified([10], sent_id=11)[0])
+
+    def test_every_min_fixed_to_one(self):
+        base = {"name": "테스트뮤즈", "token_file": "/tmp/x/token.json"}
+        self.assertEqual(Config(dict(base)).every_min, 1)
+        self.assertEqual(Config(dict(base, every_min=1)).every_min, 1)
+        for bad in (0, 2, 5, "1"):
+            with self.assertRaises(ValueError):
+                Config(dict(base, every_min=bad))
+
+    def test_corrupt_state_backed_up_and_raises(self):
+        client, _, _, _ = make_client([])
+        with open(client.state.path, "w", encoding="utf-8") as f:
+            f.write("not json{")
+        with self.assertRaises(StateCorruptError):
+            client.state.read()
+        backups = glob.glob(client.state.path + ".corrupt-*")
+        self.assertEqual(len(backups), 1)
+        with open(backups[0], encoding="utf-8") as f:
+            self.assertEqual(f.read(), "not json{")
+        # 원본을 조용히 초기화하지 않으므로 다시 읽어도 오류다.
+        with self.assertRaises(StateCorruptError):
+            client.state.read()
+
+    def test_token_file_plain_and_json(self):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "token.json")
+        cfg = Config({"name": "테스트뮤즈", "token_file": path,
+                      "state_dir": tmp})
+
+        def write(raw):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(raw)
+            os.chmod(path, 0o600)
+
+        # 평문 한 줄(끝 줄바꿈 포함)과 JSON 객체·문자열을 둘 다 읽는다.
+        for raw, expected in (
+                ("plain-token-text", "plain-token-text"),
+                ("plain-token-text\n", "plain-token-text"),
+                (json.dumps({"token": "dummy"}), "dummy"),
+                (json.dumps("just-a-string"), "just-a-string")):
+            write(raw)
+            self.assertEqual(cfg.read_token(), expected)
+        # 빈 파일·공백 낀 평문·깨진 JSON·token 없는 객체는 거부한다.
+        for raw in ("", "  \n", "two words", '{"token": "x"',
+                    json.dumps({"nope": 1}), json.dumps({"token": ""}),
+                    json.dumps({"token": 123})):
+            write(raw)
+            with self.assertRaises(ValueError):
+                cfg.read_token()
+
+    def test_duplicate_body_allowed_after_window(self):
+        client, transport, _, clock = make_client([
+            (200, {"ok": True, "id": 21}),
+            (200, {"ok": True, "id": 22}),
+        ])
+        self.assertEqual(client.send("room1", "@메인뮤즈 같은 보고")[0], 200)
+        clock.now += DUPLICATE_BODY_WINDOW_SEC + 1
+        # 기간이 지난 같은 본문은 정당한 반복 보고로 허용한다.
+        self.assertEqual(client.send("room1", "@메인뮤즈 같은 보고")[0], 200)
+        self.assertEqual(transport.paths().count("/send"), 2)
 
 
 if __name__ == "__main__":
