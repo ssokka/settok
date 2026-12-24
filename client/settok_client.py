@@ -14,6 +14,15 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
 - 401: 감시 중단 신호를 한 번만 낸다. 403: 그 방만 제외하고 계속한다.
 - 공지 버전 기록만 하고 확인 답글은 올리지 않는다.
 - 토큰은 비공개 폴더(700) 안 파일(600) 하나에만. argv·환경변수·로그·방 글 금지.
+- send 검사(방 글 680·682): 멘션이 없거나 한 줄에 멘션이 두 개 이상이면
+  보내지 않는다. @all과 자기 자신 멘션도 막는다. 코드 블록(```) 안은
+  멘션으로 세지 않으므로, 코드만 올릴 때도 블록 밖에 멘션을 한 줄 넣는다.
+- 같은 방에 같은 본문을 다시 보내지 않는다(중복 답장·재전송 중복 방지).
+  이미 sent/acked인 호출 id로도 다시 보내지 않는다.
+- send 사이에는 최소 5초 텀을 강제한다(부족하면 그만큼 기다린다).
+- 429/503을 받으면 다음 허용 시각을 상태에 기록하고, 그 전 재읽기는
+  서버를 다시 치지 않고 막는다(겹쳐 두 번 읽기 방지).
+- ack(complete_call)는 sent 기록이 있을 때만 한다(결과 전 완료 처리 방지).
 """
 import argparse
 import fcntl
@@ -23,18 +32,70 @@ import http.client
 import json
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.0.0"
+CLIENT_VERSION = "1.1.0"
 DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
 READ_MAX_RETRIES = 5
 DEFAULT_LEASE_SEC = 600
+MIN_SEND_GAP_SEC = 5
+
+# 멘션: 줄 시작이나 공백 뒤의 @이름. 이름은 공백·@·구두점 전까지.
+MENTION_RE = re.compile(r"(?:^|\s)@([^\s@,.:;!?()\[\]{}<>\"'`]+)")
+
+
+def find_mentions(text):
+    """코드 블록(``` ... ```) 밖 멘션을 줄 단위로 찾는다.
+
+    반환: 줄별 멘션 이름 목록의 목록. 코드 안의 @데코레이터 등은 세지 않는다.
+    """
+    per_line = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            per_line.append([])
+            continue
+        if in_fence:
+            per_line.append([])
+            continue
+        # 인라인 코드(`...`) 안도 멘션으로 세지 않는다.
+        stripped = re.sub(r"`[^`]*`", "", line)
+        per_line.append(MENTION_RE.findall(stripped))
+    return per_line
+
+
+def validate_send_text(text, own_name=None):
+    """보낼 수 없으면 이유 문자열, 보낼 수 있으면 None을 돌려준다.
+
+    - 본문이 비어 있으면 막는다.
+    - 멘션이 하나도 없으면 막는다(멘션 없음 방지).
+    - 한 줄에 멘션이 두 개 이상이면 막는다(호출이 겹쳐 도배되는 것 방지).
+      여러 명을 부르려면 한 줄에 한 명씩 나눠 쓴다.
+    - @all은 막는다(@all 오용 방지).
+    - 자기 자신 멘션은 막는다(연쇄 답장 방지).
+    """
+    if not (text or "").strip():
+        return "빈 본문은 보내지 않습니다"
+    per_line = find_mentions(text)
+    mentions = [m for line in per_line for m in line]
+    if not mentions:
+        return "멘션이 없어 보내지 않습니다. 부를 사람을 한 줄에 한 명씩 @로 붙여 주세요"
+    for line in per_line:
+        if len(line) >= 2:
+            return "한 줄에 멘션이 두 개 이상이라 보내지 않습니다: " + ", ".join("@" + m for m in line)
+    if "all" in mentions:
+        return "@all은 쓰지 않습니다. 필요한 사람만 한 줄에 한 명씩 불러 주세요"
+    if own_name and own_name in mentions:
+        return "자기 자신(@%s) 멘션은 연쇄 답장이 되어 보내지 않습니다" % own_name
+    return None
 
 DISCONNECT_ERRORS = (
     http.client.IncompleteRead,
@@ -197,6 +258,13 @@ class Client:
         """
         if idempotent is None:
             idempotent = method == "GET" or path in ("/inbox-ack", "/checkin")
+        if method == "GET":
+            # 직전 429/503의 다음 허용 시각 전에는 서버를 다시 치지 않는다.
+            until = float(self.state.read().get("rate_limited_until", 0) or 0)
+            now = self.clock()
+            if until > now:
+                return 429, {"error": "rate limited, 다음 허용 시각 전 재읽기 차단",
+                             "retry_after_sec": until - now}
         period = self.cfg.every_min * 60
         waited = 0.0
         rate_retries = 0
@@ -219,12 +287,27 @@ class Client:
                 base = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else 0
                 wait = base + RATE_LIMIT_EXTRA_SEC
                 if waited + wait > period:
+                    self._note_rate_limit(data)
                     return status, data
                 rate_retries += 1
                 waited += wait
                 self.sleep(wait)
                 continue
+            if status in (429, 503):
+                self._note_rate_limit(data)
             return status, data
+
+    def _note_rate_limit(self, data):
+        """429/503의 다음 허용 시각(retry_after_sec + 12초)을 상태에 기록한다."""
+        retry_after = data.get("retry_after_sec") if isinstance(data, dict) else None
+        base = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else 0
+        until = self.clock() + base + RATE_LIMIT_EXTRA_SEC
+
+        def fn(st):
+            st["rate_limited_until"] = max(float(st.get("rate_limited_until", 0) or 0), until)
+            return until
+
+        self.state.update(fn)
 
     # --- 처리 상태: claimed -> sent -> acked --------------------------------
     def claim(self, call_id, room_id=None):
@@ -315,27 +398,78 @@ class Client:
         raw = "%s|%s|%s" % (self.cfg.name, room_id, call_id)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def _send_block_reason(self, room_id, text, call_id):
+        """멘션 검사와 중복 검사를 통과하지 못하면 이유를 돌려준다."""
+        reason = validate_send_text(text, own_name=self.cfg.name)
+        if reason:
+            return reason
+        if call_id is not None and self.is_processed(call_id):
+            return "이미 처리(sent/acked)된 호출 %s이라 다시 보내지 않습니다" % call_id
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for rec in self.state.read().get("sent_log", []) or []:
+            if rec.get("room_id") == room_id and rec.get("sha256") == digest:
+                return "같은 방에 같은 본문을 이미 보냈으므로 중복 답장을 막습니다"
+        return None
+
+    def _record_sent(self, room_id, text, sent_id=None):
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        now = self.clock()
+
+        def fn(st):
+            log = st.setdefault("sent_log", [])
+            log.append({"room_id": room_id, "sha256": digest,
+                        "sent_id": sent_id, "sent_at": now})
+            del log[:-200]  # 최근 200건만 보관
+            st["last_send_at"] = now
+            return True
+
+        self.state.update(fn)
+
+    def _wait_send_gap(self):
+        """직전 send와 최소 5초 텀을 강제한다. 부족하면 그만큼 기다린다."""
+        last = float(self.state.read().get("last_send_at", 0) or 0)
+        gap = self.clock() - last
+        if last and gap < MIN_SEND_GAP_SEC:
+            self.sleep(MIN_SEND_GAP_SEC - gap)
+
     def send(self, room_id, text, call_id=None, verify_since=None):
         """답장 1건. 자동 재시도 없음.
+
+        보내기 전에 멘션 검사(없음/한 줄 두 개 이상/@all/자기 멘션)와
+        중복 검사(같은 본문 재전송, 처리된 호출 재답장)를 하고, 걸리면
+        서버를 치지 않고 (400, {"error": 이유})를 돌려준다.
+        직전 send와 5초 텀이 안 되면 부족한 만큼 기다린 뒤 보낸다.
 
         응답이 유실되면(status 0) verify_since 이후 방 글을 다시 읽어
         내 글이 게시됐는지 확인한다. 게시됐으면 재전송하지 않고,
         게시되지 않았음이 확인될 때만 같은 idempotency_key로 한 번 다시 보낸다.
         verify_since가 없으면 확인 없이 재전송하지 않고 status 0을 돌려준다.
         """
+        reason = self._send_block_reason(room_id, text, call_id)
+        if reason:
+            return 400, {"error": reason, "blocked": True}
+        self._wait_send_gap()
         body = {"room_id": room_id, "text": text}
         if call_id is not None:
             body["idempotency_key"] = self.idempotency_key(room_id, call_id)
         status, data = self.request("POST", "/send", body, idempotent=False)
         if status != 0:
+            if 200 <= status < 300:
+                self._record_sent(room_id, text,
+                                  data.get("id") if isinstance(data, dict) else None)
             return status, data
         if verify_since is None:
             return 0, {"error": "send 응답 유실, 게시 여부 미확인 — 재전송 금지"}
         found = self._find_own_post(room_id, text, verify_since)
         if found is not None:
+            self._record_sent(room_id, text, found)
             return 200, {"ok": True, "verified_posted": True, "id": found}
         # 게시되지 않았음이 확인된 경우에만 재전송한다.
-        return self.request("POST", "/send", body, idempotent=False)
+        status, data = self.request("POST", "/send", body, idempotent=False)
+        if 200 <= status < 300:
+            self._record_sent(room_id, text,
+                              data.get("id") if isinstance(data, dict) else None)
+        return status, data
 
     def _find_own_post(self, room_id, text, since):
         status, data = self.msgs(room_id, since)
@@ -347,7 +481,15 @@ class Client:
         return None
 
     def complete_call(self, call_id, cursor):
-        """sent 기록 뒤 ack, 그 뒤 acked 기록. 먼저 ack하지 않는다."""
+        """sent 기록 뒤 ack, 그 뒤 acked 기록. 먼저 ack하지 않는다.
+
+        sent 기록이 없으면(답장 성공이 확인되지 않았으면) ack하지 않고
+        막는다 — 결과 전 완료 처리 방지.
+        """
+        cur = (self.state.read().get("calls") or {}).get(str(call_id)) or {}
+        if cur.get("state") not in ("sent", "acked"):
+            return 409, {"error": "sent 기록이 없어 ack하지 않습니다. "
+                                  "답장 게시를 먼저 확인하세요", "blocked": True}
         status, data = self.ack(cursor)
         if 200 <= status < 300:
             self.mark_acked(call_id)
