@@ -76,7 +76,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.3.1-candidate"
+CLIENT_VERSION = "1.3.6-candidate"
 DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
@@ -505,6 +505,90 @@ class Client:
         self.rng = rng or random.Random()
         self.clock = clock
 
+
+    # --- 속도 제한 측정 기록 (토큰·글 내용·방 이름 제외) -------------------
+    def _log_request(self, method, path, status, started, attempt, group_id, data):
+        try:
+            retry_after = data.get("retry_after_sec") if isinstance(data, dict) else None
+            rec = {"ts_ms": int(started * 1000), "method": method,
+                   "path": path.split("?")[0], "status": status,
+                   "dur_ms": int((self.clock() - started) * 1000),
+                   "retry_after_sec": retry_after, "attempt": attempt,
+                   "group_id": group_id}
+            log_path = os.path.join(self.cfg.state_dir, "request-log.jsonl")
+            # 잠금 아래에서 append만 한다. 동시 기록이 서로의 줄을
+            # 덮어쓰지 않고, 깨진 줄(개행 없는 꼬리 포함) 뒤에도
+            # 새 기록이 그 줄에 붙어 함께 사라지지 않는다.
+            lock = open(log_path + ".lock", "a+")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                fd = os.open(log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a+b") as f:
+                    f.seek(0, os.SEEK_END)
+                    if f.tell() > 0:
+                        f.seek(-1, os.SEEK_END)
+                        if f.read(1) != b"\n":
+                            f.write(b"\n")
+                    f.write((json.dumps(rec) + "\n").encode("utf-8"))
+                os.chmod(log_path, 0o600)
+                with open(log_path, "rb") as f:
+                    lines = f.read().splitlines()
+                if len(lines) > 2000:
+                    fd = os.open(log_path, os.O_WRONLY | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(b"\n".join(lines[-2000:]) + b"\n")
+                    os.chmod(log_path, 0o600)
+            finally:
+                lock.close()
+        except Exception:
+            pass  # 기록 실패가 원래 요청을 막지 않는다
+
+    def rate_summary(self):
+        log_path = os.path.join(self.cfg.state_dir, "request-log.jsonl")
+        recs, broken = [], 0
+        lock = None
+        try:
+            # 기록 쪽 배타 잠금과 맞춰, 쓰는 중인 줄을 깨진 줄로
+            # 오인하지 않는다. 잠금을 못 잡아도 읽기는 시도한다.
+            try:
+                lock = open(log_path + ".lock", "a+")
+                fcntl.flock(lock, fcntl.LOCK_SH)
+            except Exception:
+                if lock is not None:
+                    lock.close()
+                    lock = None
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        if not isinstance(rec, dict) or not all(
+                                k in rec for k in ("path", "status", "ts_ms")):
+                            raise ValueError("기록 형식이 아님")
+                        recs.append(rec)
+                    except Exception:
+                        broken += 1
+        except Exception:
+            pass
+        finally:
+            if lock is not None:
+                lock.close()
+        by_path, by_status, gaps, retry_afters = {}, {}, [], []
+        prev = None
+        for r in recs:
+            by_path[r["path"]] = by_path.get(r["path"], 0) + 1
+            by_status[str(r["status"])] = by_status.get(str(r["status"]), 0) + 1
+            if r["status"] == 429:
+                if prev is not None:
+                    gaps.append(r["ts_ms"] - prev["ts_ms"])
+                if isinstance(r.get("retry_after_sec"), (int, float)):
+                    retry_afters.append(r["retry_after_sec"])
+            prev = r
+        return {"count": len(recs), "broken_lines": broken,
+                "by_path": by_path, "by_status": by_status,
+                "gap_before_429_ms": gaps, "retry_after_sec": retry_afters}
+
     # --- 전송: 429/503과 읽기 끊김 규칙을 한곳에서 강제한다 -----------------
     def request(self, method, path, body=None, idempotent=None):
         """(status, data). status 0은 응답 유실(게시 여부 불명)을 뜻한다.
@@ -527,10 +611,15 @@ class Client:
         waited = 0.0
         rate_retries = 0
         read_retries = 0
+        group_id = "%08x" % self.rng.getrandbits(32)
+        attempt = 0
         while True:
+            started = self.clock()
             try:
                 status, data = self.transport(method, path, body)
             except DISCONNECT_ERRORS as e:
+                self._log_request(method, path, 0, started, attempt, group_id, None)
+                attempt += 1
                 if not idempotent or read_retries >= READ_MAX_RETRIES:
                     return 0, {"error": type(e).__name__}
                 wait = min(2 ** read_retries, 16) + self.rng.uniform(0, 1)
@@ -540,6 +629,8 @@ class Client:
                 waited += wait
                 self.sleep(wait)
                 continue
+            self._log_request(method, path, status, started, attempt, group_id, data)
+            attempt += 1
             if status in (429, 503) and idempotent and rate_retries < RATE_LIMIT_MAX_RETRIES:
                 retry_after = data.get("retry_after_sec") if isinstance(data, dict) else None
                 base = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else 0
@@ -649,9 +740,11 @@ class Client:
         return bool(cur and cur.get("state") in ("sent", "acked", "ack_only"))
 
     # --- 공지 버전: 기록만, 확인 답글 없음 ----------------------------------
-    def record_notice_version(self, version):
+    def record_notice_version(self, version, notice_hash=None):
         def fn(st):
             st["notice_version"] = version
+            if notice_hash:
+                st["notice_hash"] = notice_hash
             st["notice_recorded_at"] = self.clock()
             return version
 
@@ -1089,6 +1182,50 @@ class Client:
                             "next_cursor": (result.get("payload") or {})
                             .get("next_cursor")}}
 
+    def _scan_all_mentions(self, room_id):
+        """msgs에서 전체 멘션 글을 찾아 claim하고 호출 목록으로 돌려준다.
+
+        코드 블록·인라인 코드 안 표기는 제외하고, 한글 조사가 붙은
+        표기도 인식한다. 첫 스캔은 최근 하나만 깨운다. claim에 실패한
+        글 앞에서는 커서를 전진시키지 않아 호출이 묻히지 않는다.
+        """
+        cursors = self.state.read().get("all_scan") or {}
+        first = room_id not in cursors
+        since = int(cursors.get(room_id) or 0)
+        status, data = self.msgs(room_id, since)
+        if status != 200:
+            return []
+        found = []
+        for m in data.get("msgs", []) or []:
+            if m.get("who") == self.cfg.name or m.get("type") == "system":
+                continue
+            text = re.sub(r"```.*?```", "", m.get("text") or "", flags=re.S)
+            text = re.sub(r"`[^`]*`", "", text)
+            if re.search(r"(?<![A-Za-z0-9_])@all(?![A-Za-z0-9_])", text):
+                found.append(m)
+        if first and found:
+            found = found[-1:]
+        fresh = []
+        blocked_at = None
+        for m in found:
+            cid = m.get("id")
+            if cid is None or self.is_processed(cid):
+                continue
+            if blocked_at is None:
+                blocked_at = cid  # 처리 완료 전 글 앞에서는 커서 보류
+            if self.claim(cid, room_id, reply_expected=True):
+                fresh.append({"message_id": cid, "addressed_to": "all",
+                              "via": "all", "reply_expected": True})
+        last_id = data.get("last_id")
+        if isinstance(last_id, int):
+            target = last_id if blocked_at is None else min(last_id, blocked_at - 1)
+            if target > since:
+                def save(st):
+                    st.setdefault("all_scan", {})[room_id] = target
+                    return True
+                self.state.update(save)
+        return fresh
+
     def _poll_once_locked(self):
         cached = self._cached_wake()
         if cached is not None:
@@ -1132,6 +1269,11 @@ class Client:
                                   if isinstance(c, dict) else None)
                 if self.claim(cid, room_id, reply_expected=reply_expected):
                     fresh.append(c)
+            # 서버 inbox는 @all 글을 called에 싣지 않는다(1420번 확인).
+            # unread가 called보다 많을 때만 msgs를 읽어 @all을 호출로 잡는다.
+            unread = room.get("unread")
+            if isinstance(unread, int) and unread > len(room.get("called", []) or []):
+                fresh.extend(self._scan_all_mentions(room_id))
             if fresh:
                 wake_rooms.append(
                     {"room_id": room_id, "title": room.get("title"), "called": fresh}
@@ -1171,6 +1313,7 @@ def main(argv=None):
     sub.add_parser("poll")
     sub.add_parser("inbox")
     sub.add_parser("checkin")
+    sub.add_parser("rate-summary")
     m = sub.add_parser("msgs"); m.add_argument("room_id"); m.add_argument("since", nargs="?", default="0")
     s = sub.add_parser("send"); s.add_argument("room_id")
     s.add_argument("--call-id"); s.add_argument("--verify-since")
@@ -1189,7 +1332,11 @@ def main(argv=None):
     w = sub.add_parser("work"); w.add_argument("room_id"); w.add_argument("op")
     mk = sub.add_parser("mark"); mk.add_argument("ids", nargs="+")
     mk.add_argument("--sent-id", help="send 응답의 글 id(게시 기록 검증용)")
-    nv = sub.add_parser("notice-version"); nv.add_argument("version")
+    # dest를 notice_version으로 분리한다. "version"이면 전역 --version과
+    # 충돌해 값이 참이 되고, 기록 없이 버전만 출력하고 끝나 버린다.
+    nv = sub.add_parser("notice-version")
+    nv.add_argument("notice_version", metavar="version")
+    nv.add_argument("notice_hash", metavar="hash", nargs="?")
     args = p.parse_args(argv)
 
     if args.version:
@@ -1197,6 +1344,9 @@ def main(argv=None):
         return 0
     client = Client(Config.load(args.config))
 
+    if args.cmd == "rate-summary":
+        print(json.dumps(client.rate_summary(), ensure_ascii=False))
+        return 0
     if args.cmd == "poll":
         print(json.dumps(client.poll_once(), ensure_ascii=False))
         return 0
@@ -1210,8 +1360,9 @@ def main(argv=None):
         print(json.dumps({"status": 200, "data": {"marked": args.ids}}))
         return 0
     if args.cmd == "notice-version":  # 기록만, 방에 답글 없음
-        client.record_notice_version(args.version)
-        print(json.dumps({"status": 200, "data": {"notice_version": args.version}}))
+        client.record_notice_version(args.notice_version, args.notice_hash)
+        print(json.dumps({"status": 200, "data": {"notice_version": args.notice_version,
+                                                  "notice_hash": args.notice_hash}}))
         return 0
     if args.cmd == "inbox":
         status, data = client.request("GET", "/inbox")
