@@ -76,7 +76,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.3.6-candidate"
+CLIENT_VERSION = "1.3.7-candidate"
 DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
@@ -490,6 +490,21 @@ def urllib_transport(base_url, token, trusted_proxy=None):
     return transport
 
 
+FAMILY = ("와이프뮤즈", "딸래미뮤즈", "동생뮤즈", "막내뮤즈", "아버지뮤즈", "어머니뮤즈")
+GEMINI = ("제미나이일반", "제미나이프로", "제미나이검증")
+AUDIT_SEC = 300
+
+
+def mentions_me(text, name):
+    names = ["all", name]
+    if name in FAMILY:
+        names.append("일반뮤즈")
+    if name in GEMINI:
+        names.append("제미나이(?!일반|프로|검증)")
+    return bool(re.search(r"(?<![A-Za-z0-9_])@(?:%s)(?![A-Za-z0-9_])"
+                          % "|".join(names), text))
+
+
 class Client:
     def __init__(self, config, transport=None, sleeper=time.sleep, rng=None, clock=time.time):
         self.cfg = config
@@ -773,6 +788,8 @@ class Client:
         reason = validate_send_text(text, own_name=self.cfg.name)
         if reason:
             return reason
+        if call_id is not None and str(call_id) in self.state.read().get("unknown_sends", {}):
+            return "게시 여부 미확인 호출 %s: 다른 AI나 사람의 확인 필요" % call_id
         if call_id is not None and self.is_processed(call_id):
             return "이미 처리(sent/acked/ack_only)된 호출 %s이라 다시 보내지 않습니다" % call_id
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -839,23 +856,15 @@ class Client:
                                   data.get("id") if isinstance(data, dict) else None,
                                   call_id=call_id)
             return status, data
-        if verify_since is None:
-            return 0, {"error": "send 응답 유실, 게시 여부 미확인 — 재전송 금지"}
-        found = self._find_own_post(room_id, text, verify_since)
-        if found is POST_UNKNOWN:
-            # 확인 실패를 '게시 안 됨'으로 보면 중복 게시가 생긴다.
-            return 0, {"error": "send 응답 유실, 게시 여부 확인 불가 — 재전송 금지",
-                       "posted_unknown": True}
-        if found is not None:
+        found = None if verify_since is None else \
+            self._find_own_post(room_id, text, verify_since)
+        if found is not None and found is not POST_UNKNOWN:
             self._record_sent(room_id, text, found, call_id=call_id)
             return 200, {"ok": True, "verified_posted": True, "id": found}
-        # 게시되지 않았음이 확인된 경우에만 재전송한다.
-        status, data = self.request("POST", "/send", body, idempotent=False)
-        if 200 <= status < 300:
-            self._record_sent(room_id, text,
-                              data.get("id") if isinstance(data, dict) else None,
-                              call_id=call_id)
-        return status, data
+        if call_id is not None:
+            self.state.update(lambda st: st.setdefault("unknown_sends", {}).update(
+                {str(call_id): self.clock()}))
+        return 0, {"error": "게시 여부 미확인 — 재전송 금지", "posted_unknown": True}
 
     def _find_own_post(self, room_id, text, since):
         """게시됐으면 글 id, 안 됐음이 확인되면 None, 확인 불가면 POST_UNKNOWN."""
@@ -1201,7 +1210,7 @@ class Client:
                 continue
             text = re.sub(r"```.*?```", "", m.get("text") or "", flags=re.S)
             text = re.sub(r"`[^`]*`", "", text)
-            if re.search(r"(?<![A-Za-z0-9_])@all(?![A-Za-z0-9_])", text):
+            if mentions_me(text, self.cfg.name):
                 found.append(m)
         if first and found:
             found = found[-1:]
@@ -1272,7 +1281,14 @@ class Client:
             # 서버 inbox는 @all 글을 called에 싣지 않는다(1420번 확인).
             # unread가 called보다 많을 때만 msgs를 읽어 @all을 호출로 잡는다.
             unread = room.get("unread")
-            if isinstance(unread, int) and unread > len(room.get("called", []) or []):
+            at = self.state.read().get("next_audit", {}).get(str(room_id))
+            due = at is not None and now >= at
+            extra = isinstance(unread, int) and unread > len(room.get("called", []) or [])
+            if at is None or due:
+                    nxt = now + AUDIT_SEC + self.rng.uniform(-60, 60)
+                    self.state.update(lambda st: st.setdefault(
+                        "next_audit", {}).update({str(room_id): nxt}))
+            if due or extra:
                 fresh.extend(self._scan_all_mentions(room_id))
             if fresh:
                 wake_rooms.append(

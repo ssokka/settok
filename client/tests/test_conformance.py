@@ -137,17 +137,17 @@ class ConformanceTest(unittest.TestCase):
         self.assertTrue(data["verified_posted"])
         self.assertEqual(transport.paths().count("/send"), 1)  # 중복 없음
 
-    def test_5b_send_lost_and_not_posted_resends_once_same_key(self):
+    def test_5b_send_lost_and_not_listed_never_resends(self):
         client, transport, _, _ = make_client([
             http.client.RemoteDisconnected("closed"),
-            (200, {"msgs": []}),                            # 게시 안 됨 확인
-            (200, {"ok": True, "id": 12}),
+            (200, {"msgs": []}),
         ])
-        status, _ = client.send("room1", "@메인뮤즈 답장", call_id=10, verify_since=9)
-        self.assertEqual(status, 200)
-        keys = [b["idempotency_key"] for _, p, b in transport.log if p == "/send"]
-        self.assertEqual(len(keys), 2)
-        self.assertEqual(keys[0], keys[1])
+        status, data = client.send("room1", "@메인뮤즈 답장", call_id=10, verify_since=9)
+        self.assertEqual(status, 0)
+        self.assertTrue(data["posted_unknown"])
+        status, _ = client.send("room1", "@메인뮤즈 다시", call_id=10)
+        self.assertEqual(status, 400)
+        self.assertEqual(transport.paths().count("/send"), 1)
 
     def test_6_lease_blocks_takeover_until_expiry(self):
         client, _, _, clock = make_client([])
