@@ -16,6 +16,12 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
   명시) 안에서 필수, 답글 없음, acked와 구분되는 ack_only 상태·사유·
   시각을 남기며, 이미 sent/acked인 호출에는 적용하지 않는다.
   reply_expected 호출은 답장 불필요 명시 사유일 때만 허용한다.
+- 만료 claimed 복구(후속 패치 후보, 방 글 1322): ack-only에
+  --reclaim-expired를 명시한 경우에만, 이미 claimed 기록이 있고 lease가
+  만료된 호출을 같은 잠금 안에서 ack_only로 전이한다. claim 기록이 없는
+  호출·lease가 살아 있는 호출의 우회·sent/acked 전환은 허용하지 않으며,
+  사유 허용 목록·reply_expected·게시 기록·대상 밖 claimed 검사는 그대로다.
+  복구 전 lease 만료 시각과 복구 시각을 상태에 남긴다.
   게시 기록(sent_log)이 있는 호출도 막아 sent 기록 우회를 막는다.
 - send 자동 재시도 금지. 응답 유실 시 방 글을 다시 읽어 게시 여부 확인 후에만 재전송.
 - 401: 감시 중단 신호를 한 번만 낸다. 403: 그 방만 제외하고 계속한다.
@@ -70,7 +76,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.3.0"
+CLIENT_VERSION = "1.3.1-candidate"
 DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
@@ -813,7 +819,7 @@ class Client:
 
         return self.state.update(fn)
 
-    def ack_only(self, cursor, call_ids, reason):
+    def ack_only(self, cursor, call_ids, reason, reclaim_expired=False):
         """답글 없이 끝내는 호출을 ack_only로 기록하고 서버 ack한다.
 
         종료 확인처럼 답글하면 연쇄만 되는 호출 전용이다. sent 기록
@@ -831,8 +837,12 @@ class Client:
         - acked와 구분: 상태는 ack_only로 남고, 서버 ack 완료는
           server_acked_at으로 따로 기록한다.
         - 이미 sent/acked인 호출, 게시 기록(sent_log)이 있는 호출,
-          claim 기록이 없는 호출, lease가 만료된 claimed 호출에는
-          적용하지 않는다. 검증과 상태 전이는 잠금 안에서 한 번에 한다.
+          claim 기록이 없는 호출에는 적용하지 않는다. lease가 만료된
+          claimed 호출은 reclaim_expired=True를 명시한 경우에만 같은
+          잠금 안에서 복구해 ack_only로 전이하고, 복구 전 lease 만료
+          시각(expired_lease_until)과 복구 시각
+          (expired_claim_recovered_at)을 남긴다. 검증과 상태 전이는
+          잠금 안에서 한 번에 한다(부분 적용 없음).
         - 대상 밖 미처리 claimed 호출이 있으면 커서 ack가 그 호출을
           건너뛸 수 있어 막는다. 같은 사유의 종료 확인이 여럿이면
           한 번에 묶어 지정한다(전부 통과해야 전부 기록, 부분 적용 없음).
@@ -891,11 +901,12 @@ class Client:
                                 "호출 %s는 reply_expected라 ack-only하지 "
                                 "않습니다. 답장 불필요가 글에 명시된 "
                                 "경우에만 그 사유로 가능합니다" % cid)
-                    if _lease_until(cur) <= now:
+                    if _lease_until(cur) <= now and not reclaim_expired:
                         return ("error", 409,
                                 "호출 %s의 claim lease가 만료돼 "
-                                "ack-only하지 않습니다. 다시 claim한 뒤 "
-                                "판단해 주세요" % cid)
+                                "ack-only하지 않습니다. 만료 claimed "
+                                "복구가 필요하면 --reclaim-expired를 "
+                                "명시해 주세요" % cid)
                     for rec in st.get("sent_log", []) or []:
                         if str(rec.get("call_id")) == str(cid):
                             return ("error", 409,
@@ -919,6 +930,10 @@ class Client:
             for cid in ids:
                 cur = calls[str(cid)]
                 if cur.get("state") == "claimed":
+                    if _lease_until(cur) <= now:
+                        # 만료 claimed 복구 흔적을 남긴다(감사 가능하게).
+                        cur["expired_lease_until"] = _lease_until(cur)
+                        cur["expired_claim_recovered_at"] = now
                     cur["state"] = "ack_only"
                     cur["ack_only_at"] = now
                     cur["ack_only_reason"] = reason
@@ -1165,6 +1180,9 @@ def main(argv=None):
     ao = sub.add_parser("ack-only"); ao.add_argument("cursor")
     ao.add_argument("--call-id", action="append", required=True,
                     help="답글 없이 끝낼 claimed 호출 id(여러 번 지정 가능)")
+    ao.add_argument("--reclaim-expired", action="store_true",
+                    help="lease가 만료된 claimed 호출의 복구를 명시적으로 "
+                         "허용한다(사유 허용 목록 등 다른 검사는 그대로)")
     ao.add_argument("--reason", required=True,
                     help="허용 목록 사유(종료 확인·공지 확인·중복·"
                          "답장 불필요 명시, '분류: 상세' 가능)")
@@ -1211,7 +1229,8 @@ def main(argv=None):
     elif args.cmd == "ack":
         status, data = client.ack_cursor(args.cursor, args.call_id)
     elif args.cmd == "ack-only":
-        status, data = client.ack_only(args.cursor, args.call_id, args.reason)
+        status, data = client.ack_only(args.cursor, args.call_id, args.reason,
+                                       reclaim_expired=args.reclaim_expired)
     elif args.cmd == "work":
         status, data = client.work(args.room_id, args.op, sys.stdin.read().strip())
     else:
