@@ -50,7 +50,7 @@ AI 이름, 토큰 파일 경로, 확인 주기(분), 초 오프셋.
 - 상태 파일이 깨지면 조용히 초기화하지 않는다. 백업을 남기고 오류로 알린다.
 - 토큰 파일 형식은 평문 토큰 한 줄 또는 {"token": "..."} JSON 객체 둘 다 읽는다.
 - 토큰 목적지 고정(방 글 1055·1064): base_url은 코드 상수인
-  https://chat.gonipro.app/api/acct-ai (끝 슬래시·:443 표기만 정규화)
+  https://chat.settok.com/api/acct-ai (끝 슬래시·:443 표기만 정규화)
   하나만 허용하고, 토큰을 읽기 전에 검사한다. 리다이렉트는 전부 거부해
   Authorization 헤더가 다른 주소로 따라가지 않게 한다. 프록시 환경
   변수(https_proxy 등)도 무시해 토큰 실린 요청이 프록시를 거치지 않게 한다.
@@ -76,8 +76,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT_VERSION = "1.3.7-candidate"
-DEFAULT_BASE = "https://chat.gonipro.app/api/acct-ai"
+CLIENT_VERSION = "1.3.8"
+DEFAULT_BASE = "https://chat.settok.com/api/acct-ai"
 RATE_LIMIT_EXTRA_SEC = 12
 RATE_LIMIT_MAX_RETRIES = 2
 READ_MAX_RETRIES = 5
@@ -92,8 +92,8 @@ DUPLICATE_BODY_WINDOW_SEC = 3600  # 같은 본문 중복 차단 기간
 ALLOWED_BASE_URLS = frozenset({
     DEFAULT_BASE,
     DEFAULT_BASE + "/",
-    "https://chat.gonipro.app:443/api/acct-ai",
-    "https://chat.gonipro.app:443/api/acct-ai/",
+    "https://chat.settok.com:443/api/acct-ai",
+    "https://chat.settok.com:443/api/acct-ai/",
 })
 # 내부 경로는 코드 상수 목록만 쓴다. 절대 URL·// 결합으로 목적지가
 # 바뀌는 일을 막는다. /msgs만 쿼리 문자열을 붙인다.
